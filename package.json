@@ -1,0 +1,22 @@
+{
+  "name": "ryn-plan",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "firebase-admin": "^14.7.0",
+    "mammoth": "^1.13.1",
+    "multer": "^2.5.0",
+    "unpdf": "^3.1.0",
+    "xlsx": "^0.18.5"
+  }
+}
