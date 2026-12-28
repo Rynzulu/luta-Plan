@@ -2,8 +2,8 @@
 import crypto4 from "crypto";
 import express from "express";
 import fs4 from "fs";
-import path4 from "path";
-import { fileURLToPath } from "url";
+import path5 from "path";
+import { fileURLToPath as fileURLToPath2 } from "url";
 import dotenv from "dotenv";
 import multer from "multer";
 import { GoogleGenAI } from "@google/genai";
@@ -13,7 +13,13 @@ import { getAuth as getFirebaseAdminAuth } from "firebase-admin/auth";
 // server/curriculumDb.ts
 import crypto from "crypto";
 import fs from "fs";
-import path from "path";
+import path2 from "path";
+
+// server/appRoot.ts
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+var moduleDir = path.dirname(fileURLToPath(import.meta.url));
+var APP_ROOT = path.basename(moduleDir) === "server" ? path.resolve(moduleDir, "..") : moduleDir;
 
 // src/data/zambiaCurriculum.ts
 var ZAMBIAN_GRADES = [
@@ -2322,10 +2328,10 @@ var INITIAL_SAVED_DOCUMENTS = [
 ];
 
 // server/curriculumDb.ts
-var DATA_DIR = path.resolve(process.cwd(), "data");
-var DB_PATH = path.join(DATA_DIR, "curriculum-db.json");
-var ADMIN_AUTH_PATH = path.join(DATA_DIR, "admin-auth.json");
-var UPLOAD_DIR = path.resolve(process.cwd(), "uploads", "curriculum");
+var DATA_DIR = path2.resolve(APP_ROOT, "data");
+var DB_PATH = path2.join(DATA_DIR, "curriculum-db.json");
+var ADMIN_AUTH_PATH = path2.join(DATA_DIR, "admin-auth.json");
+var UPLOAD_DIR = path2.resolve(APP_ROOT, "uploads", "curriculum");
 var SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
 var sessions = /* @__PURE__ */ new Map();
 function ensureDirs() {
@@ -3206,9 +3212,9 @@ function revokeAdminToken(authHeader) {
 // server/billingGate.ts
 import crypto2 from "node:crypto";
 import fs2 from "node:fs";
-import path2 from "node:path";
-var DATA_DIR2 = path2.resolve("data");
-var STORE_PATH = path2.join(DATA_DIR2, "billing-gate.json");
+import path3 from "node:path";
+var DATA_DIR2 = path3.resolve(APP_ROOT, "data");
+var STORE_PATH = path3.join(DATA_DIR2, "billing-gate.json");
 function getPeriodKey(date = /* @__PURE__ */ new Date()) {
   const y = date.getUTCFullYear();
   const m = String(date.getUTCMonth() + 1).padStart(2, "0");
@@ -3876,9 +3882,9 @@ ${extractedText.slice(0, 55e3)}`,
 // server/planningDb.ts
 import crypto3 from "crypto";
 import fs3 from "fs";
-import path3 from "path";
-var DATA_DIR3 = path3.resolve(process.cwd(), "data");
-var PLANNING_DB_PATH = path3.join(DATA_DIR3, "planning-db.json");
+import path4 from "path";
+var DATA_DIR3 = path4.resolve(APP_ROOT, "data");
+var PLANNING_DB_PATH = path4.join(DATA_DIR3, "planning-db.json");
 function ensureDir() {
   fs3.mkdirSync(DATA_DIR3, { recursive: true });
 }
@@ -4314,19 +4320,20 @@ var PlanningDatabase = class {
 var planningDb = new PlanningDatabase();
 
 // server.ts
+var __filename = fileURLToPath2(import.meta.url);
+var __dirname = path5.dirname(__filename);
+dotenv.config({ path: path5.resolve(__dirname, ".env") });
 dotenv.config();
-var __filename = fileURLToPath(import.meta.url);
-var __dirname = path4.dirname(__filename);
 var RAW_PORT = (process.env.PORT || "").trim();
 var PORT = RAW_PORT ? /^\d+$/.test(RAW_PORT) ? Number(RAW_PORT) : RAW_PORT : 3e3;
 var MODEL_NAME = "gemini-helium";
 var CDC_BASE_URL = "https://library.cdcrepository.info";
-var CDC_CACHE_DIR = path4.resolve(__dirname, ".cdc-cache");
-var STATIC_CATALOG_PATH = fs4.existsSync(path4.resolve(__dirname, "src/data/cdcLibraryCatalog.json")) ? path4.resolve(__dirname, "src/data/cdcLibraryCatalog.json") : path4.resolve(__dirname, "data/cdcLibraryCatalog.json");
+var CDC_CACHE_DIR = path5.resolve(__dirname, ".cdc-cache");
+var STATIC_CATALOG_PATH = fs4.existsSync(path5.resolve(__dirname, "src/data/cdcLibraryCatalog.json")) ? path5.resolve(__dirname, "src/data/cdcLibraryCatalog.json") : path5.resolve(__dirname, "data/cdcLibraryCatalog.json");
 var INITIAL_ADMIN_EMAIL = "rynzulu@gmail.com";
 function getFirebaseProjectId() {
   try {
-    const cfgPath = path4.resolve(__dirname, "firebase-applet-config.json");
+    const cfgPath = path5.resolve(__dirname, "firebase-applet-config.json");
     if (!fs4.existsSync(cfgPath)) return null;
     const raw = JSON.parse(fs4.readFileSync(cfgPath, "utf-8"));
     const pid = raw?.projectId?.trim();
@@ -4396,7 +4403,7 @@ var upload = multer({
     // 20 MB
   },
   fileFilter: (_req, file, cb) => {
-    const ext = path4.extname(file.originalname || "").toLowerCase();
+    const ext = path5.extname(file.originalname || "").toLowerCase();
     if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
       cb(new Error("Only PDF (.pdf), Word (.docx), and Excel (.xlsx) files are allowed."));
       return;
@@ -5193,7 +5200,7 @@ function handleGeminiError(res, err) {
   res.status(500).json({ error: raw, code: "AI_ERROR" });
 }
 function readCachedCdcCatalog() {
-  const liveCachedPath = path4.join(CDC_CACHE_DIR, "catalog.json");
+  const liveCachedPath = path5.join(CDC_CACHE_DIR, "catalog.json");
   if (fs4.existsSync(liveCachedPath)) {
     return JSON.parse(fs4.readFileSync(liveCachedPath, "utf-8"));
   }
@@ -5204,8 +5211,8 @@ function readCachedCdcCatalog() {
 }
 async function fetchCdcPdfBuffer(id, resourceKind) {
   fs4.mkdirSync(CDC_CACHE_DIR, { recursive: true });
-  const cacheFile = path4.join(CDC_CACHE_DIR, `${resourceKind}-${id}.bin`);
-  const metaFile = path4.join(CDC_CACHE_DIR, `${resourceKind}-${id}.meta.json`);
+  const cacheFile = path5.join(CDC_CACHE_DIR, `${resourceKind}-${id}.bin`);
+  const metaFile = path5.join(CDC_CACHE_DIR, `${resourceKind}-${id}.meta.json`);
   if (fs4.existsSync(cacheFile) && fs4.existsSync(metaFile)) {
     const meta = JSON.parse(fs4.readFileSync(metaFile, "utf-8"));
     return {
@@ -5282,10 +5289,12 @@ async function startServer() {
   );
   app.get("/api/health", (_req, res) => {
     const aiConfigured = Boolean(getAiClient());
+    const distFound = fs4.existsSync(path5.resolve(__dirname, "dist", "index.html")) || fs4.existsSync(path5.resolve(__dirname, "cpanel-deploy", "dist", "index.html"));
     res.json({
       ok: true,
       model: MODEL_NAME,
       aiConfigured,
+      distFound,
       curriculumStats: curriculumDb.getStats()
     });
   });
@@ -5449,15 +5458,15 @@ async function startServer() {
         res.status(400).json({ error: "Please select a PDF, DOCX, or XLSX file to upload." });
         return;
       }
-      const ext = path4.extname(file.originalname || "").toLowerCase();
+      const ext = path5.extname(file.originalname || "").toLowerCase();
       if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
         res.status(400).json({ error: "Unsupported file extension." });
         return;
       }
-      const safeOriginal = path4.basename(file.originalname).replace(/[^a-zA-Z0-9._ -]/g, "_").slice(0, 140);
+      const safeOriginal = path5.basename(file.originalname).replace(/[^a-zA-Z0-9._ -]/g, "_").slice(0, 140);
       const storedFilename = `${crypto4.randomUUID()}${ext}`;
-      const resolvedTarget = path4.resolve(UPLOAD_DIR, storedFilename);
-      const resolvedBase = path4.resolve(UPLOAD_DIR) + path4.sep;
+      const resolvedTarget = path5.resolve(UPLOAD_DIR, storedFilename);
+      const resolvedBase = path5.resolve(UPLOAD_DIR) + path5.sep;
       if (!resolvedTarget.startsWith(resolvedBase)) {
         res.status(400).json({ error: "Invalid upload destination path." });
         return;
@@ -5954,7 +5963,7 @@ async function startServer() {
     const docTitle = clampStr(body.title, 180, `CDC Document #${id}`);
     fs4.mkdirSync(CDC_CACHE_DIR, { recursive: true });
     const cacheKey = `${resourceKind}-${id}-${targetGrade.replace(/[^a-zA-Z0-9]/g, "_").toLowerCase() || "all"}`;
-    const extractedCachePath = path4.join(CDC_CACHE_DIR, `extracted-${cacheKey}.json`);
+    const extractedCachePath = path5.join(CDC_CACHE_DIR, `extracted-${cacheKey}.json`);
     if (fs4.existsSync(extractedCachePath)) {
       const cachedTopics = JSON.parse(
         fs4.readFileSync(extractedCachePath, "utf-8")
@@ -6433,7 +6442,7 @@ ${JSON.stringify(docForPrompt)}`,
     });
     res.json({ ok: true, received: true });
   });
-  const isCompiledServer = path4.extname(__filename) === ".js" || path4.extname(__filename) === ".mjs";
+  const isCompiledServer = path5.extname(__filename) === ".js" || path5.extname(__filename) === ".mjs";
   const serveStaticProd = process.env.NODE_ENV === "production" || isCompiledServer && process.env.NODE_ENV !== "development";
   if (!serveStaticProd) {
     const { createServer: createViteServer } = await import("vite");
@@ -6444,11 +6453,11 @@ ${JSON.stringify(docForPrompt)}`,
     app.use(vite.middlewares);
   } else {
     const candidateDistPaths = [
-      path4.resolve(__dirname, "dist"),
-      path4.resolve(__dirname, "cpanel-deploy", "dist")
+      path5.resolve(__dirname, "dist"),
+      path5.resolve(__dirname, "cpanel-deploy", "dist")
     ];
     const distPath = candidateDistPaths.find(
-      (candidate) => fs4.existsSync(path4.join(candidate, "index.html"))
+      (candidate) => fs4.existsSync(path5.join(candidate, "index.html"))
     );
     if (distPath) {
       app.use(
@@ -6457,7 +6466,7 @@ ${JSON.stringify(docForPrompt)}`,
           setHeaders: (res, filePath) => {
             if (filePath.endsWith(".html")) {
               res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-            } else if (filePath.includes(`${path4.sep}assets${path4.sep}`)) {
+            } else if (filePath.includes(`${path5.sep}assets${path5.sep}`)) {
               res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
             }
           }
@@ -6473,7 +6482,7 @@ ${JSON.stringify(docForPrompt)}`,
           return;
         }
         res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-        res.sendFile(path4.join(distPath, "index.html"));
+        res.sendFile(path5.join(distPath, "index.html"));
       });
     } else {
       console.error("Production build not found in:", candidateDistPaths);

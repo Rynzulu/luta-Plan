@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.local
+.env.production
+*.log
+.DS_Store
+uploads/curriculum/*
+!uploads/curriculum/.gitkeep
+.cdc-cache/*
+!.cdc-cache/.gitkeep
+data/planning-db.json
+data/billing-gate.json
+data/admin-auth.json
