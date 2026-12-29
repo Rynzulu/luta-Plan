@@ -1,25 +1,1956 @@
 // server.ts
-import crypto4 from "crypto";
+import crypto6 from "crypto";
 import express from "express";
-import fs4 from "fs";
-import path5 from "path";
+import fs5 from "fs";
+import path6 from "path";
 import { fileURLToPath as fileURLToPath2 } from "url";
 import dotenv from "dotenv";
 import multer from "multer";
 import { GoogleGenAI } from "@google/genai";
-import { getApp, getApps, initializeApp as initFirebaseAdminApp } from "firebase-admin/app";
-import { getAuth as getFirebaseAdminAuth } from "firebase-admin/auth";
 
-// server/curriculumDb.ts
-import crypto from "crypto";
-import fs from "fs";
-import path2 from "path";
+// server/appDb.ts
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path2 from "node:path";
+import mysql from "mysql2/promise";
 
 // server/appRoot.ts
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 var moduleDir = path.dirname(fileURLToPath(import.meta.url));
 var APP_ROOT = path.basename(moduleDir) === "server" ? path.resolve(moduleDir, "..") : moduleDir;
+
+// server/appDb.ts
+var INITIAL_ADMIN_EMAIL = "rynzulu@gmail.com";
+var SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1e3;
+var LOCAL_STORE_PATH = path2.resolve(APP_ROOT, "data", "app-store.json");
+function emptyLocalStore() {
+  return {
+    version: 1,
+    users: {},
+    sessions: {},
+    schools: {},
+    schoolMembers: {},
+    planningRecords: {},
+    notifications: {},
+    workLogs: {},
+    curriculumMirror: {},
+    packages: {},
+    billingConfig: {},
+    subscriptions: {},
+    payments: {},
+    usageLogs: {}
+  };
+}
+function sanitizeId(input, fallbackPrefix = "id") {
+  const cleaned = String(input || "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 96);
+  return cleaned || `${fallbackPrefix}-${Date.now()}`;
+}
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+function verifyPassword(password, stored) {
+  const parts = String(stored || "").split(":");
+  if (parts.length !== 2) return false;
+  const [salt, hexHash] = parts;
+  if (!salt || !hexHash) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(hexHash, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+function hashToken(rawToken) {
+  return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
+function toIso(value) {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "string" && value) return value;
+  return (/* @__PURE__ */ new Date()).toISOString();
+}
+function parseJsonObject(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value;
+  }
+  if (typeof value === "string" && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+function toSafeUser(row) {
+  const p = row.profileJson || {};
+  return {
+    uid: row.uid,
+    email: row.email,
+    emailVerified: true,
+    displayName: row.teacherName,
+    teacherName: row.teacherName,
+    role: row.role,
+    schoolId: row.schoolId,
+    schoolName: row.schoolName,
+    tsNumber: String(p.tsNumber || ""),
+    employeeNumber: String(p.employeeNumber || ""),
+    jobTitle: String(p.jobTitle || "Class Teacher"),
+    district: String(p.district || "Lusaka"),
+    province: String(p.province || "Lusaka"),
+    department: String(p.department || "Primary / Secondary"),
+    defaultBoys: Math.max(0, Math.min(500, Math.round(Number(p.defaultBoys) || 24))),
+    defaultGirls: Math.max(0, Math.min(500, Math.round(Number(p.defaultGirls) || 26))),
+    academicYear: String(p.academicYear || (/* @__PURE__ */ new Date()).getUTCFullYear()),
+    currentTerm: String(p.currentTerm || "Term 1"),
+    ...typeof p.schoolLogoDataUrl === "string" ? { schoolLogoDataUrl: p.schoolLogoDataUrl } : {},
+    showSchoolLogo: Boolean(p.showSchoolLogo),
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt
+  };
+}
+var AppDatabase = class {
+  constructor() {
+    this.pool = null;
+    this.mode = "local_json";
+    this.ready = false;
+    this.initError = null;
+    this.localCache = null;
+  }
+  getMode() {
+    return this.mode;
+  }
+  isReady() {
+    return this.ready;
+  }
+  getInitError() {
+    return this.initError;
+  }
+  isMysqlConfigured() {
+    return Boolean(
+      (process.env.DB_HOST || "").trim() && (process.env.DB_NAME || "").trim() && (process.env.DB_USER || "").trim()
+    );
+  }
+  async init() {
+    if (this.ready) return;
+    if (this.isMysqlConfigured()) {
+      try {
+        const rawPort = (process.env.DB_PORT || "").trim();
+        const parsedPort = rawPort ? Number(rawPort) : 3306;
+        const safePort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 3306;
+        if (rawPort && safePort !== parsedPort) {
+          console.warn(
+            `Invalid DB_PORT (${rawPort}); expected 1-65535. Using default MySQL port 3306.`
+          );
+        }
+        const safeHost = (process.env.DB_HOST || "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+        this.pool = mysql.createPool({
+          host: safeHost,
+          port: safePort,
+          database: (process.env.DB_NAME || "").trim(),
+          user: (process.env.DB_USER || "").trim(),
+          password: process.env.DB_PASSWORD || "",
+          waitForConnections: true,
+          connectionLimit: 10,
+          queueLimit: 0,
+          charset: "utf8mb4"
+        });
+        await this.pool.query("SELECT 1");
+        await this.ensureMysqlSchema();
+        this.mode = "mysql";
+        this.ready = true;
+        this.initError = null;
+        console.log("rYN Plan database connected: MySQL");
+        return;
+      } catch (err) {
+        this.initError = err instanceof Error ? err.message : String(err);
+        console.error("MySQL connection failed; falling back to local JSON store:", this.initError);
+        this.pool = null;
+      }
+    }
+    this.mode = "local_json";
+    this.ensureLocalStore();
+    this.ready = true;
+    console.log("rYN Plan database mode: local JSON store (set DB_HOST, DB_NAME, DB_USER, DB_PASSWORD for MySQL)");
+  }
+  ensureLocalStore() {
+    if (this.localCache) return this.localCache;
+    fs.mkdirSync(path2.dirname(LOCAL_STORE_PATH), { recursive: true });
+    if (fs.existsSync(LOCAL_STORE_PATH)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(LOCAL_STORE_PATH, "utf8"));
+        this.localCache = { ...emptyLocalStore(), ...raw };
+        return this.localCache;
+      } catch {
+      }
+    }
+    this.localCache = emptyLocalStore();
+    this.persistLocalStore();
+    return this.localCache;
+  }
+  persistLocalStore() {
+    if (!this.localCache) return;
+    fs.mkdirSync(path2.dirname(LOCAL_STORE_PATH), { recursive: true });
+    const tmpPath = `${LOCAL_STORE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(this.localCache, null, 2), "utf8");
+    fs.renameSync(tmpPath, LOCAL_STORE_PATH);
+  }
+  async ensureMysqlSchema() {
+    if (!this.pool) return;
+    const statements = [
+      `CREATE TABLE IF NOT EXISTS users (
+        uid VARCHAR(96) PRIMARY KEY,
+        email VARCHAR(200) NOT NULL UNIQUE,
+        password_hash VARCHAR(255) NOT NULL,
+        teacher_name VARCHAR(150) NOT NULL,
+        role VARCHAR(20) NOT NULL DEFAULT 'teacher',
+        school_id VARCHAR(96) NOT NULL,
+        school_name VARCHAR(200) NOT NULL,
+        profile_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS sessions (
+        token_hash CHAR(64) PRIMARY KEY,
+        uid VARCHAR(96) NOT NULL,
+        expires_at VARCHAR(40) NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        INDEX idx_sessions_uid (uid)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS schools (
+        id VARCHAR(96) PRIMARY KEY,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS school_members (
+        school_id VARCHAR(96) NOT NULL,
+        uid VARCHAR(96) NOT NULL,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL,
+        PRIMARY KEY (school_id, uid)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS planning_records (
+        id VARCHAR(128) PRIMARY KEY,
+        owner_id VARCHAR(96) NOT NULL,
+        school_id VARCHAR(96) NOT NULL,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL,
+        INDEX idx_planning_owner (owner_id),
+        INDEX idx_planning_school (school_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS notifications (
+        id VARCHAR(128) PRIMARY KEY,
+        owner_id VARCHAR(96) NOT NULL,
+        school_id VARCHAR(96) NOT NULL,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL,
+        INDEX idx_notifications_owner (owner_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS work_logs (
+        id VARCHAR(128) PRIMARY KEY,
+        owner_id VARCHAR(96) NOT NULL,
+        school_id VARCHAR(96) NOT NULL,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL,
+        INDEX idx_work_logs_owner (owner_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS curriculum_mirror (
+        id VARCHAR(128) PRIMARY KEY,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS packages (
+        id VARCHAR(128) PRIMARY KEY,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS billing_config (
+        id VARCHAR(64) PRIMARY KEY,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS subscriptions (
+        id VARCHAR(96) PRIMARY KEY,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS payments (
+        id VARCHAR(128) PRIMARY KEY,
+        user_id VARCHAR(96) NOT NULL,
+        school_id VARCHAR(96) NOT NULL,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL,
+        INDEX idx_payments_user (user_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+      `CREATE TABLE IF NOT EXISTS usage_logs (
+        id VARCHAR(128) PRIMARY KEY,
+        user_id VARCHAR(96) NOT NULL,
+        period_key VARCHAR(16) NOT NULL,
+        data_json LONGTEXT NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL,
+        INDEX idx_usage_user_period (user_id, period_key)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+    ];
+    for (const sql of statements) {
+      await this.pool.query(sql);
+    }
+  }
+  // ==================== USERS & AUTH ====================
+  async countUsers() {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.query("SELECT COUNT(*) AS cnt FROM users");
+      return Number(rows[0]?.cnt || 0);
+    }
+    return Object.keys(this.ensureLocalStore().users).length;
+  }
+  async findUserByEmail(email) {
+    await this.init();
+    const norm = String(email || "").trim().toLowerCase();
+    if (!norm) return null;
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        "SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1",
+        [norm]
+      );
+      if (!rows.length) return null;
+      return this.mapMysqlUser(rows[0]);
+    }
+    const store = this.ensureLocalStore();
+    return Object.values(store.users).find((u) => u.email.toLowerCase() === norm) || null;
+  }
+  async findUserByUid(uid) {
+    await this.init();
+    if (!uid) return null;
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        "SELECT * FROM users WHERE uid = ? LIMIT 1",
+        [uid]
+      );
+      if (!rows.length) return null;
+      return this.mapMysqlUser(rows[0]);
+    }
+    return this.ensureLocalStore().users[uid] || null;
+  }
+  async listUsers() {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        "SELECT * FROM users ORDER BY created_at DESC LIMIT 200"
+      );
+      return rows.map((r) => this.mapMysqlUser(r));
+    }
+    return Object.values(this.ensureLocalStore().users).sort(
+      (a, b) => b.createdAt.localeCompare(a.createdAt)
+    );
+  }
+  mapMysqlUser(r) {
+    return {
+      uid: String(r.uid),
+      email: String(r.email),
+      passwordHash: String(r.password_hash),
+      teacherName: String(r.teacher_name),
+      role: r.role === "admin" ? "admin" : "teacher",
+      schoolId: String(r.school_id),
+      schoolName: String(r.school_name),
+      profileJson: parseJsonObject(r.profile_json),
+      createdAt: toIso(r.created_at),
+      updatedAt: toIso(r.updated_at)
+    };
+  }
+  async createUser(params) {
+    await this.init();
+    const normEmail = params.email.trim().toLowerCase().slice(0, 200);
+    const existingCount = await this.countUsers();
+    const role = params.forceRole ?? (existingCount === 0 || normEmail === INITIAL_ADMIN_EMAIL.toLowerCase() ? "admin" : "teacher");
+    const uid = `usr-${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const schoolName = (params.schoolName || "Zambia Basic School").trim().slice(0, 200);
+    const schoolId = sanitizeId(schoolName, "school");
+    const teacherName = (params.teacherName || "Educator").trim().slice(0, 150);
+    const passwordHash = hashPassword(params.password);
+    const profileJson = {
+      tsNumber: "",
+      employeeNumber: "",
+      jobTitle: role === "admin" ? "School Administrator" : "Class Teacher",
+      district: "Lusaka",
+      province: "Lusaka",
+      department: "General Education",
+      defaultBoys: 24,
+      defaultGirls: 26,
+      academicYear: String((/* @__PURE__ */ new Date()).getUTCFullYear()),
+      currentTerm: "Term 1",
+      showSchoolLogo: false,
+      ...params.profileJson || {}
+    };
+    const row = {
+      uid,
+      email: normEmail,
+      passwordHash,
+      teacherName,
+      role,
+      schoolId,
+      schoolName,
+      profileJson,
+      createdAt: now,
+      updatedAt: now
+    };
+    if (this.pool) {
+      await this.pool.execute(
+        `INSERT INTO users (uid, email, password_hash, teacher_name, role, school_id, school_name, profile_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.uid,
+          row.email,
+          row.passwordHash,
+          row.teacherName,
+          row.role,
+          row.schoolId,
+          row.schoolName,
+          JSON.stringify(row.profileJson),
+          row.createdAt,
+          row.updatedAt
+        ]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      store.users[row.uid] = row;
+      this.persistLocalStore();
+    }
+    const existingSchool = await this.getSchool(schoolId);
+    if (!existingSchool) {
+      await this.upsertSchool(schoolId, {
+        id: schoolId,
+        name: schoolName,
+        district: String(profileJson.district || "Lusaka"),
+        province: String(profileJson.province || "Lusaka"),
+        ownerId: uid
+      });
+    }
+    await this.upsertSchoolMember(schoolId, uid, {
+      uid,
+      schoolId,
+      displayName: teacherName,
+      email: normEmail,
+      role,
+      status: "active"
+    });
+    return row;
+  }
+  async updateUserProfile(uid, patch) {
+    await this.init();
+    const existing = await this.findUserByUid(uid);
+    if (!existing) return null;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const schoolName = (patch.schoolName ?? existing.schoolName).trim().slice(0, 200);
+    const schoolId = sanitizeId(schoolName, "school");
+    const teacherName = (patch.teacherName ?? existing.teacherName).trim().slice(0, 150);
+    const role = patch.role ?? existing.role;
+    const profileJson = { ...existing.profileJson, ...patch.profileJson || {} };
+    const updated = {
+      ...existing,
+      teacherName,
+      schoolId,
+      schoolName,
+      role,
+      profileJson,
+      updatedAt: now
+    };
+    if (this.pool) {
+      await this.pool.execute(
+        `UPDATE users
+         SET teacher_name = ?, role = ?, school_id = ?, school_name = ?, profile_json = ?, updated_at = ?
+         WHERE uid = ?`,
+        [
+          updated.teacherName,
+          updated.role,
+          updated.schoolId,
+          updated.schoolName,
+          JSON.stringify(updated.profileJson),
+          updated.updatedAt,
+          uid
+        ]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      store.users[uid] = updated;
+      this.persistLocalStore();
+    }
+    if (schoolId !== existing.schoolId) {
+      const existingSchool = await this.getSchool(schoolId);
+      if (!existingSchool) {
+        await this.upsertSchool(schoolId, {
+          id: schoolId,
+          name: schoolName,
+          district: String(profileJson.district || "Lusaka"),
+          province: String(profileJson.province || "Lusaka"),
+          ownerId: uid
+        });
+      }
+    }
+    await this.upsertSchoolMember(schoolId, uid, {
+      uid,
+      schoolId,
+      displayName: teacherName,
+      email: updated.email,
+      role,
+      status: "active"
+    });
+    return updated;
+  }
+  async createSession(uid) {
+    await this.init();
+    const rawToken = crypto.randomBytes(32).toString("hex");
+    const tokenHash = hashToken(rawToken);
+    const now = /* @__PURE__ */ new Date();
+    const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+    const createdAt = now.toISOString();
+    if (this.pool) {
+      await this.pool.execute(
+        "INSERT INTO sessions (token_hash, uid, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        [tokenHash, uid, expiresAt, createdAt]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      store.sessions[tokenHash] = { uid, expiresAt, createdAt };
+      this.persistLocalStore();
+    }
+    return rawToken;
+  }
+  async validateSession(rawToken) {
+    await this.init();
+    if (!rawToken || rawToken.length < 16) return null;
+    const tokenHash = hashToken(rawToken);
+    const nowMs = Date.now();
+    let session = null;
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        "SELECT uid, expires_at FROM sessions WHERE token_hash = ? LIMIT 1",
+        [tokenHash]
+      );
+      if (rows.length) {
+        session = { uid: String(rows[0].uid), expiresAt: String(rows[0].expires_at) };
+      }
+    } else {
+      const s = this.ensureLocalStore().sessions[tokenHash];
+      if (s) session = { uid: s.uid, expiresAt: s.expiresAt };
+    }
+    if (!session) return null;
+    const expMs = Date.parse(session.expiresAt);
+    if (Number.isNaN(expMs) || expMs <= nowMs) {
+      await this.revokeSession(rawToken);
+      return null;
+    }
+    return this.findUserByUid(session.uid);
+  }
+  async revokeSession(rawToken) {
+    await this.init();
+    if (!rawToken) return;
+    const tokenHash = hashToken(rawToken);
+    if (this.pool) {
+      await this.pool.execute("DELETE FROM sessions WHERE token_hash = ?", [tokenHash]);
+    } else {
+      const store = this.ensureLocalStore();
+      delete store.sessions[tokenHash];
+      this.persistLocalStore();
+    }
+  }
+  // ==================== SCHOOLS & MEMBERS ====================
+  async getSchool(id) {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        "SELECT * FROM schools WHERE id = ? LIMIT 1",
+        [id]
+      );
+      if (!rows.length) return null;
+      return {
+        id: String(rows[0].id),
+        data: parseJsonObject(rows[0].data_json),
+        createdAt: String(rows[0].created_at),
+        updatedAt: String(rows[0].updated_at)
+      };
+    }
+    return this.ensureLocalStore().schools[id] || null;
+  }
+  async upsertSchool(id, data) {
+    await this.init();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (this.pool) {
+      await this.pool.execute(
+        `INSERT INTO schools (id, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE data_json = VALUES(data_json), updated_at = VALUES(updated_at)`,
+        [id, JSON.stringify(data), now, now]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      const prev = store.schools[id];
+      store.schools[id] = { id, data, createdAt: prev?.createdAt || now, updatedAt: now };
+      this.persistLocalStore();
+    }
+  }
+  async listSchoolMembers(schoolId) {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        "SELECT * FROM school_members WHERE school_id = ? LIMIT 100",
+        [schoolId]
+      );
+      return rows.map((r) => ({
+        id: String(r.uid),
+        schoolId: String(r.school_id),
+        data: parseJsonObject(r.data_json),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at)
+      }));
+    }
+    const store = this.ensureLocalStore();
+    return Object.values(store.schoolMembers).filter((m) => m.schoolId === schoolId);
+  }
+  async upsertSchoolMember(schoolId, uid, data) {
+    await this.init();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (this.pool) {
+      await this.pool.execute(
+        `INSERT INTO school_members (school_id, uid, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE data_json = VALUES(data_json), updated_at = VALUES(updated_at)`,
+        [schoolId, uid, JSON.stringify(data), now, now]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      const key = `${schoolId}::${uid}`;
+      const prev = store.schoolMembers[key];
+      store.schoolMembers[key] = {
+        id: uid,
+        schoolId,
+        data,
+        createdAt: prev?.createdAt || now,
+        updatedAt: now
+      };
+      this.persistLocalStore();
+    }
+  }
+  // ==================== GENERIC OWNER-SCOPED COLLECTIONS ====================
+  async listOwned(collection, ownerId, max = 200) {
+    await this.init();
+    const tableMap = {
+      planningRecords: "planning_records",
+      notifications: "notifications",
+      workLogs: "work_logs"
+    };
+    const lim = Math.max(1, Math.min(500, Math.round(max)));
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        `SELECT * FROM ${tableMap[collection]} WHERE owner_id = ? ORDER BY updated_at DESC LIMIT ${lim}`,
+        [ownerId]
+      );
+      return rows.map((r) => ({
+        id: String(r.id),
+        ownerId: String(r.owner_id),
+        schoolId: String(r.school_id),
+        data: parseJsonObject(r.data_json),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at)
+      }));
+    }
+    return Object.values(this.ensureLocalStore()[collection]).filter((d) => d.ownerId === ownerId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, lim);
+  }
+  async getOwned(collection, id) {
+    await this.init();
+    const tableMap = {
+      planningRecords: "planning_records",
+      notifications: "notifications",
+      workLogs: "work_logs"
+    };
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        `SELECT * FROM ${tableMap[collection]} WHERE id = ? LIMIT 1`,
+        [id]
+      );
+      if (!rows.length) return null;
+      const r = rows[0];
+      return {
+        id: String(r.id),
+        ownerId: String(r.owner_id),
+        schoolId: String(r.school_id),
+        data: parseJsonObject(r.data_json),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at)
+      };
+    }
+    return this.ensureLocalStore()[collection][id] || null;
+  }
+  async upsertOwned(collection, doc) {
+    await this.init();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const tableMap = {
+      planningRecords: "planning_records",
+      notifications: "notifications",
+      workLogs: "work_logs"
+    };
+    const prev = await this.getOwned(collection, doc.id);
+    const createdAt = prev?.createdAt || now;
+    if (this.pool) {
+      await this.pool.execute(
+        `INSERT INTO ${tableMap[collection]} (id, owner_id, school_id, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE data_json = VALUES(data_json), school_id = VALUES(school_id), updated_at = VALUES(updated_at)`,
+        [doc.id, doc.ownerId, doc.schoolId, JSON.stringify(doc.data), createdAt, now]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      store[collection][doc.id] = {
+        id: doc.id,
+        ownerId: doc.ownerId,
+        schoolId: doc.schoolId,
+        data: doc.data,
+        createdAt,
+        updatedAt: now
+      };
+      this.persistLocalStore();
+    }
+    return { id: doc.id, ownerId: doc.ownerId, schoolId: doc.schoolId, data: doc.data, createdAt, updatedAt: now };
+  }
+  async deleteOwned(collection, id) {
+    await this.init();
+    const tableMap = {
+      planningRecords: "planning_records",
+      notifications: "notifications",
+      workLogs: "work_logs"
+    };
+    if (this.pool) {
+      await this.pool.execute(`DELETE FROM ${tableMap[collection]} WHERE id = ?`, [id]);
+    } else {
+      const store = this.ensureLocalStore();
+      delete store[collection][id];
+      this.persistLocalStore();
+    }
+  }
+  // ==================== SIMPLE KEY/JSON COLLECTIONS ====================
+  async listDocs(collection) {
+    await this.init();
+    const tableMap = {
+      packages: "packages",
+      billingConfig: "billing_config",
+      subscriptions: "subscriptions",
+      curriculumMirror: "curriculum_mirror"
+    };
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        `SELECT * FROM ${tableMap[collection]} LIMIT 500`
+      );
+      return rows.map((r) => ({
+        id: String(r.id),
+        data: parseJsonObject(r.data_json),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at)
+      }));
+    }
+    return Object.values(this.ensureLocalStore()[collection]);
+  }
+  async getDoc(collection, id) {
+    await this.init();
+    const tableMap = {
+      packages: "packages",
+      billingConfig: "billing_config",
+      subscriptions: "subscriptions",
+      curriculumMirror: "curriculum_mirror"
+    };
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        `SELECT * FROM ${tableMap[collection]} WHERE id = ? LIMIT 1`,
+        [id]
+      );
+      if (!rows.length) return null;
+      return {
+        id: String(rows[0].id),
+        data: parseJsonObject(rows[0].data_json),
+        createdAt: String(rows[0].created_at),
+        updatedAt: String(rows[0].updated_at)
+      };
+    }
+    return this.ensureLocalStore()[collection][id] || null;
+  }
+  async upsertDoc(collection, id, data) {
+    await this.init();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const tableMap = {
+      packages: "packages",
+      billingConfig: "billing_config",
+      subscriptions: "subscriptions",
+      curriculumMirror: "curriculum_mirror"
+    };
+    const prev = await this.getDoc(collection, id);
+    const createdAt = prev?.createdAt || now;
+    if (this.pool) {
+      await this.pool.execute(
+        `INSERT INTO ${tableMap[collection]} (id, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE data_json = VALUES(data_json), updated_at = VALUES(updated_at)`,
+        [id, JSON.stringify(data), createdAt, now]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      store[collection][id] = { id, data, createdAt, updatedAt: now };
+      this.persistLocalStore();
+    }
+    return { id, data, createdAt, updatedAt: now };
+  }
+  async deleteDoc(collection, id) {
+    await this.init();
+    const tableMap = {
+      packages: "packages",
+      billingConfig: "billing_config",
+      subscriptions: "subscriptions",
+      curriculumMirror: "curriculum_mirror"
+    };
+    if (this.pool) {
+      await this.pool.execute(`DELETE FROM ${tableMap[collection]} WHERE id = ?`, [id]);
+    } else {
+      const store = this.ensureLocalStore();
+      delete store[collection][id];
+      this.persistLocalStore();
+    }
+  }
+  // ==================== PAYMENTS ====================
+  async listPayments(filterUserId) {
+    await this.init();
+    if (this.pool) {
+      const [rows] = filterUserId ? await this.pool.execute(
+        "SELECT * FROM payments WHERE user_id = ? ORDER BY created_at DESC LIMIT 200",
+        [filterUserId]
+      ) : await this.pool.execute(
+        "SELECT * FROM payments ORDER BY created_at DESC LIMIT 300"
+      );
+      return rows.map((r) => ({
+        id: String(r.id),
+        userId: String(r.user_id),
+        schoolId: String(r.school_id),
+        data: parseJsonObject(r.data_json),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at)
+      }));
+    }
+    const items = Object.values(this.ensureLocalStore().payments);
+    return (filterUserId ? items.filter((p) => p.userId === filterUserId) : items).sort(
+      (a, b) => b.createdAt.localeCompare(a.createdAt)
+    );
+  }
+  async getPayment(id) {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        "SELECT * FROM payments WHERE id = ? LIMIT 1",
+        [id]
+      );
+      if (!rows.length) return null;
+      return {
+        id: String(rows[0].id),
+        userId: String(rows[0].user_id),
+        schoolId: String(rows[0].school_id),
+        data: parseJsonObject(rows[0].data_json),
+        createdAt: String(rows[0].created_at),
+        updatedAt: String(rows[0].updated_at)
+      };
+    }
+    return this.ensureLocalStore().payments[id] || null;
+  }
+  async upsertPayment(doc) {
+    await this.init();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const prev = await this.getPayment(doc.id);
+    const createdAt = prev?.createdAt || now;
+    if (this.pool) {
+      await this.pool.execute(
+        `INSERT INTO payments (id, user_id, school_id, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE data_json = VALUES(data_json), updated_at = VALUES(updated_at)`,
+        [doc.id, doc.userId, doc.schoolId, JSON.stringify(doc.data), createdAt, now]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      store.payments[doc.id] = {
+        id: doc.id,
+        userId: doc.userId,
+        schoolId: doc.schoolId,
+        data: doc.data,
+        createdAt,
+        updatedAt: now
+      };
+      this.persistLocalStore();
+    }
+    return {
+      id: doc.id,
+      userId: doc.userId,
+      schoolId: doc.schoolId,
+      data: doc.data,
+      createdAt,
+      updatedAt: now
+    };
+  }
+  // ==================== AI USAGE LOGS ====================
+  async logUsage(params) {
+    await this.init();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (this.pool) {
+      await this.pool.execute(
+        `INSERT INTO usage_logs (id, user_id, period_key, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [params.id, params.userId, params.periodKey, JSON.stringify(params.data), now, now]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      store.usageLogs[params.id] = {
+        id: params.id,
+        userId: params.userId,
+        periodKey: params.periodKey,
+        data: params.data,
+        createdAt: now,
+        updatedAt: now
+      };
+      this.persistLocalStore();
+    }
+  }
+  async countUsage(userId, periodKey) {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.execute(
+        "SELECT COUNT(*) AS cnt FROM usage_logs WHERE user_id = ? AND period_key = ?",
+        [userId, periodKey]
+      );
+      return Number(rows[0]?.cnt || 0);
+    }
+    return Object.values(this.ensureLocalStore().usageLogs).filter(
+      (l) => l.userId === userId && l.periodKey === periodKey
+    ).length;
+  }
+};
+var appDb = new AppDatabase();
+
+// server/appRoutes.ts
+import crypto3 from "node:crypto";
+
+// server/billingGate.ts
+import crypto2 from "node:crypto";
+import fs2 from "node:fs";
+import path3 from "node:path";
+var DATA_DIR = path3.resolve(APP_ROOT, "data");
+var STORE_PATH = path3.join(DATA_DIR, "billing-gate.json");
+function getPeriodKey(date = /* @__PURE__ */ new Date()) {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+function defaultStore() {
+  return {
+    requirePaidAccess: false,
+    subscriptions: {},
+    usage: {},
+    webhookReceipts: []
+  };
+}
+var cachedStore = null;
+function loadStore() {
+  if (cachedStore) return cachedStore;
+  try {
+    if (fs2.existsSync(STORE_PATH)) {
+      const raw = fs2.readFileSync(STORE_PATH, "utf8");
+      const parsed = JSON.parse(raw);
+      cachedStore = {
+        requirePaidAccess: Boolean(parsed.requirePaidAccess),
+        subscriptions: parsed.subscriptions && typeof parsed.subscriptions === "object" ? parsed.subscriptions : {},
+        usage: parsed.usage && typeof parsed.usage === "object" ? parsed.usage : {},
+        webhookReceipts: Array.isArray(parsed.webhookReceipts) ? parsed.webhookReceipts.slice(-200) : []
+      };
+      return cachedStore;
+    }
+  } catch (err) {
+    console.warn("Warning: Could not read data/billing-gate.json, starting fresh:", err);
+  }
+  cachedStore = defaultStore();
+  return cachedStore;
+}
+function saveStore(store) {
+  try {
+    if (!fs2.existsSync(DATA_DIR)) {
+      fs2.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const tmp = `${STORE_PATH}.tmp`;
+    fs2.writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
+    fs2.renameSync(tmp, STORE_PATH);
+  } catch (err) {
+    console.warn("Warning: Could not persist data/billing-gate.json:", err);
+  }
+}
+function getUserUsageCount(uid, periodKey = getPeriodKey()) {
+  const store = loadStore();
+  return Number(store.usage[`${uid}:${periodKey}`] || 0);
+}
+function recordUserUsage(uid) {
+  const store = loadStore();
+  const key = `${uid}:${getPeriodKey()}`;
+  const next = Number(store.usage[key] || 0) + 1;
+  store.usage[key] = next;
+  saveStore(store);
+  return next;
+}
+function setRequirePaidAccess(enabled) {
+  const store = loadStore();
+  store.requirePaidAccess = Boolean(enabled);
+  saveStore(store);
+  return store.requirePaidAccess;
+}
+function syncServerSubscription(snapshot) {
+  const store = loadStore();
+  store.subscriptions[snapshot.uid] = {
+    uid: String(snapshot.uid).slice(0, 128),
+    email: String(snapshot.email || "").slice(0, 200),
+    packageId: String(snapshot.packageId).slice(0, 128),
+    packageName: String(snapshot.packageName).slice(0, 100),
+    status: snapshot.status,
+    expiresAt: snapshot.expiresAt,
+    monthlyAiQuota: Math.max(0, Math.min(1e5, Math.round(Number(snapshot.monthlyAiQuota) || 0))),
+    unlimitedAi: Boolean(snapshot.unlimitedAi),
+    allowedFrameworks: Array.isArray(snapshot.allowedFrameworks) ? snapshot.allowedFrameworks.filter((f) => f === "CBC" || f === "OBC") : ["CBC", "OBC"],
+    allowedDocTypes: Array.isArray(snapshot.allowedDocTypes) ? snapshot.allowedDocTypes.slice(0, 12) : [],
+    allowWordExport: Boolean(snapshot.allowWordExport),
+    allowRecordsOfWork: Boolean(snapshot.allowRecordsOfWork),
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  saveStore(store);
+}
+function removeServerSubscription(uid) {
+  const store = loadStore();
+  if (uid in store.subscriptions) {
+    delete store.subscriptions[uid];
+    saveStore(store);
+  }
+}
+function checkUserEntitlement(params) {
+  const store = loadStore();
+  const usedThisMonth = getUserUsageCount(params.uid);
+  const sub = store.subscriptions[params.uid] || null;
+  if (params.isAdmin) {
+    return {
+      allowed: true,
+      usedThisMonth,
+      requirePaidAccess: store.requirePaidAccess,
+      subscription: sub
+    };
+  }
+  if (!store.requirePaidAccess) {
+    return {
+      allowed: true,
+      usedThisMonth,
+      requirePaidAccess: false,
+      subscription: sub
+    };
+  }
+  if (!sub) {
+    return {
+      allowed: false,
+      statusCode: 402,
+      code: "SUBSCRIPTION_REQUIRED",
+      error: "An active subscription package is required to generate AI documents. Open Plans & Billing to pay via Mobile Money (MTN MoMo, Airtel Money, or Zamtel Kwacha) or contact your administrator.",
+      usedThisMonth,
+      requirePaidAccess: true,
+      subscription: null
+    };
+  }
+  if (sub.status === "suspended") {
+    return {
+      allowed: false,
+      statusCode: 402,
+      code: "SUBSCRIPTION_SUSPENDED",
+      error: "Your subscription access is currently suspended. Please contact your administrator.",
+      usedThisMonth,
+      requirePaidAccess: true,
+      subscription: sub
+    };
+  }
+  const expiryMs = Date.parse(sub.expiresAt);
+  if (sub.status === "expired" || Number.isNaN(expiryMs) || expiryMs <= Date.now()) {
+    return {
+      allowed: false,
+      statusCode: 402,
+      code: "SUBSCRIPTION_EXPIRED",
+      error: `Your "${sub.packageName}" package has expired. Please renew via Mobile Money in Plans & Billing to restore AI document generation.`,
+      usedThisMonth,
+      requirePaidAccess: true,
+      subscription: sub
+    };
+  }
+  if (params.framework && sub.allowedFrameworks.length > 0 && !sub.allowedFrameworks.includes(params.framework)) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      code: "FRAMEWORK_NOT_INCLUDED",
+      error: `Your "${sub.packageName}" package does not include ${params.framework} planning. Please upgrade in Plans & Billing.`,
+      usedThisMonth,
+      requirePaidAccess: true,
+      subscription: sub
+    };
+  }
+  if (params.action === "generate" && params.docType && sub.allowedDocTypes.length > 0 && !sub.allowedDocTypes.includes(params.docType)) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      code: "DOCTYPE_NOT_INCLUDED",
+      error: `Your "${sub.packageName}" package does not include this document type. Please upgrade in Plans & Billing.`,
+      usedThisMonth,
+      requirePaidAccess: true,
+      subscription: sub
+    };
+  }
+  if (!sub.unlimitedAi && usedThisMonth >= sub.monthlyAiQuota) {
+    return {
+      allowed: false,
+      statusCode: 429,
+      code: "AI_QUOTA_EXCEEDED",
+      error: `You have reached your monthly AI generation limit (${sub.monthlyAiQuota} documents) for "${sub.packageName}". Please upgrade in Plans & Billing or wait until next month.`,
+      usedThisMonth,
+      requirePaidAccess: true,
+      subscription: sub
+    };
+  }
+  return {
+    allowed: true,
+    usedThisMonth,
+    requirePaidAccess: true,
+    subscription: sub
+  };
+}
+function getBillingGateSummary() {
+  const store = loadStore();
+  const periodKey = getPeriodKey();
+  const totalAiThisMonth = Object.entries(store.usage).filter(([k]) => k.endsWith(`:${periodKey}`)).reduce((sum, [, count]) => sum + Number(count || 0), 0);
+  const webhookSecret = (process.env.MOMO_WEBHOOK_SECRET || "").trim();
+  return {
+    requirePaidAccess: store.requirePaidAccess,
+    syncedSubscriptions: Object.keys(store.subscriptions).length,
+    totalAiThisMonth,
+    periodKey,
+    webhookConfigured: webhookSecret.length >= 16,
+    gatewayProvider: (process.env.MOMO_PROVIDER || "").trim() || "manual_verification",
+    recentWebhookReceipts: store.webhookReceipts.slice(-20).reverse()
+  };
+}
+function verifyWebhookSignature(rawBody, signatureHeader) {
+  const secret = (process.env.MOMO_WEBHOOK_SECRET || "").trim();
+  if (secret.length < 16 || !signatureHeader) return false;
+  const expected = crypto2.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const provided = signatureHeader.replace(/^sha256=/i, "").trim();
+  const bufA = Buffer.from(expected, "utf8");
+  const bufB = Buffer.from(provided, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto2.timingSafeEqual(bufA, bufB);
+}
+function recordWebhookReceipt(entry) {
+  const store = loadStore();
+  store.webhookReceipts.push({
+    reference: String(entry.reference || "").slice(0, 80),
+    provider: String(entry.provider || "").slice(0, 40),
+    amountZmw: Math.max(0, Math.round(Number(entry.amountZmw) || 0)),
+    status: String(entry.status || "received").slice(0, 40),
+    receivedAt: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  if (store.webhookReceipts.length > 200) {
+    store.webhookReceipts = store.webhookReceipts.slice(-200);
+  }
+  saveStore(store);
+}
+
+// server/appRoutes.ts
+var SESSION_COOKIE_NAME = "ryn_session";
+var SESSION_MAX_AGE_SEC = 14 * 24 * 60 * 60;
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+function extractSessionToken(req) {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+    const t = authHeader.slice(7).trim();
+    if (t) return { token: t, viaCookie: false };
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    return { token: cookies[SESSION_COOKIE_NAME], viaCookie: true };
+  }
+  return { token: null, viaCookie: false };
+}
+function verifyCsrfIfCookie(req, viaCookie) {
+  if (!viaCookie) return true;
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase())) return true;
+  const customHeader = req.headers["x-requested-with"];
+  if (customHeader === "rYN-Plan") return true;
+  const origin = req.headers.origin;
+  const host = (req.headers["x-forwarded-host"] || req.headers.host || "").toString().split(",")[0].trim();
+  if (typeof origin === "string" && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === host) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+function setSessionCookie(res, token) {
+  res.setHeader(
+    "Set-Cookie",
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${SESSION_MAX_AGE_SEC}`
+  );
+}
+function clearSessionCookie(res) {
+  res.setHeader(
+    "Set-Cookie",
+    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`
+  );
+}
+function makeId(prefix) {
+  return sanitizeId(`${prefix}-${Date.now()}-${crypto3.randomBytes(4).toString("hex")}`, prefix);
+}
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+function currentPeriodKey(date = /* @__PURE__ */ new Date()) {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+async function requireUser(req, res, next) {
+  const { token, viaCookie } = extractSessionToken(req);
+  if (!token) {
+    res.status(401).json({ error: "Please sign in to continue." });
+    return;
+  }
+  if (!verifyCsrfIfCookie(req, viaCookie)) {
+    res.status(403).json({ error: "Invalid request origin." });
+    return;
+  }
+  const user = await appDb.validateSession(token);
+  if (!user) {
+    res.status(401).json({ error: "Session expired. Please sign in again." });
+    return;
+  }
+  req.appUser = user;
+  req.sessionToken = token;
+  next();
+}
+async function requireAdmin(req, res, next) {
+  await requireUser(req, res, () => {
+    if (!req.appUser || req.appUser.role !== "admin") {
+      res.status(403).json({ error: "Administrator access required." });
+      return;
+    }
+    next();
+  });
+}
+function toSubSnapshot(id, data) {
+  return {
+    uid: id,
+    email: String(data.email || ""),
+    packageId: String(data.packageId || ""),
+    packageName: String(data.packageName || "Plan"),
+    status: ["active", "trial", "expired", "suspended"].includes(String(data.status)) ? data.status : "expired",
+    expiresAt: String(data.expiresAt || (/* @__PURE__ */ new Date()).toISOString()),
+    monthlyAiQuota: Math.max(0, Math.round(Number(data.monthlyAiQuota) || 0)),
+    unlimitedAi: Boolean(data.unlimitedAi),
+    allowedFrameworks: Array.isArray(data.allowedFrameworks) ? data.allowedFrameworks : ["CBC", "OBC"],
+    allowedDocTypes: Array.isArray(data.allowedDocTypes) ? data.allowedDocTypes : ["lesson_plan"],
+    allowWordExport: Boolean(data.allowWordExport),
+    allowRecordsOfWork: Boolean(data.allowRecordsOfWork),
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function registerAppRoutes(app) {
+  app.get("/api/auth/me", async (req, res) => {
+    try {
+      const userCount = await appDb.countUsers();
+      const { token } = extractSessionToken(req);
+      const user = token ? await appDb.validateSession(token) : null;
+      res.json({
+        user: user ? toSafeUser(user) : null,
+        token: user ? token : null,
+        needsAdminSetup: userCount === 0,
+        initialAdminEmail: INITIAL_ADMIN_EMAIL,
+        dbMode: appDb.getMode()
+      });
+    } catch {
+      res.status(500).json({ error: "Unable to check session status." });
+    }
+  });
+  app.post("/api/auth/register", async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const email = String(body.email || "").trim().toLowerCase();
+      const password = String(body.password || "");
+      const teacherName = String(body.teacherName || body.name || "").trim();
+      const schoolName = String(body.schoolName || "Zambia Basic School").trim();
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: "Enter a valid email address." });
+        return;
+      }
+      if (password.length < 8) {
+        res.status(400).json({ error: "Password must be at least 8 characters." });
+        return;
+      }
+      if (teacherName.length < 2) {
+        res.status(400).json({ error: "Enter your full name." });
+        return;
+      }
+      const existing = await appDb.findUserByEmail(email);
+      if (existing) {
+        res.status(409).json({ error: "An account with this email already exists. Please sign in." });
+        return;
+      }
+      const userCount = await appDb.countUsers();
+      const role = userCount === 0 ? "admin" : "teacher";
+      const user = await appDb.createUser({
+        email,
+        password,
+        teacherName,
+        schoolName,
+        forceRole: role
+      });
+      const token = await appDb.createSession(user.uid);
+      setSessionCookie(res, token);
+      res.status(201).json({
+        user: toSafeUser(user),
+        token,
+        dbMode: appDb.getMode()
+      });
+    } catch (err) {
+      console.error("Register error:", err);
+      res.status(500).json({ error: "Unable to create account right now." });
+    }
+  });
+  app.post("/api/auth/login", async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const email = String(body.email || "").trim().toLowerCase();
+      const password = String(body.password || "");
+      if (!email || !password) {
+        res.status(400).json({ error: "Enter both your email and password." });
+        return;
+      }
+      const user = await appDb.findUserByEmail(email);
+      if (!user || !verifyPassword(password, user.passwordHash)) {
+        res.status(401).json({ error: "Incorrect email or password." });
+        return;
+      }
+      const token = await appDb.createSession(user.uid);
+      setSessionCookie(res, token);
+      res.json({
+        user: toSafeUser(user),
+        token,
+        dbMode: appDb.getMode()
+      });
+    } catch (err) {
+      console.error("Login error:", err);
+      res.status(500).json({ error: "Unable to sign in right now." });
+    }
+  });
+  app.post("/api/auth/logout", async (req, res) => {
+    try {
+      const { token } = extractSessionToken(req);
+      if (token) await appDb.revokeSession(token);
+      clearSessionCookie(res);
+      res.json({ ok: true });
+    } catch {
+      clearSessionCookie(res);
+      res.json({ ok: true });
+    }
+  });
+  app.put("/api/auth/profile", requireUser, async (req, res) => {
+    try {
+      const user = req.appUser;
+      const b = req.body ?? {};
+      const updated = await appDb.updateUserProfile(user.uid, {
+        teacherName: typeof b.teacherName === "string" ? b.teacherName.slice(0, 150) : user.teacherName,
+        schoolName: typeof b.schoolName === "string" ? b.schoolName.slice(0, 200) : user.schoolName,
+        profileJson: {
+          tsNumber: String(b.tsNumber ?? user.profileJson.tsNumber ?? "").slice(0, 60),
+          employeeNumber: String(b.employeeNumber ?? user.profileJson.employeeNumber ?? "").slice(0, 60),
+          jobTitle: String(b.jobTitle ?? user.profileJson.jobTitle ?? "").slice(0, 120),
+          district: String(b.district ?? user.profileJson.district ?? "").slice(0, 120),
+          province: String(b.province ?? user.profileJson.province ?? "").slice(0, 120),
+          department: String(b.department ?? user.profileJson.department ?? "").slice(0, 120),
+          defaultBoys: Math.max(0, Math.min(500, Math.round(Number(b.defaultBoys ?? user.profileJson.defaultBoys ?? 0)))),
+          defaultGirls: Math.max(0, Math.min(500, Math.round(Number(b.defaultGirls ?? user.profileJson.defaultGirls ?? 0)))),
+          academicYear: String(b.academicYear ?? user.profileJson.academicYear ?? "2026").slice(0, 20),
+          currentTerm: String(b.currentTerm ?? user.profileJson.currentTerm ?? "Term 1").slice(0, 20),
+          ...typeof b.schoolLogoDataUrl === "string" ? { schoolLogoDataUrl: b.schoolLogoDataUrl.slice(0, 45e4) } : {},
+          ...b.showSchoolLogo !== void 0 ? { showSchoolLogo: Boolean(b.showSchoolLogo) } : {}
+        }
+      });
+      res.json({ user: updated ? toSafeUser(updated) : toSafeUser(user) });
+    } catch {
+      res.status(500).json({ error: "Unable to update profile." });
+    }
+  });
+  app.get("/api/data/records", requireUser, async (req, res) => {
+    const items = await appDb.listOwned("planningRecords", req.appUser.uid, 200);
+    res.json({
+      items: items.map((d) => ({
+        ...d.data,
+        id: d.id,
+        createdAt: d.createdAt,
+        updatedAt: d.updatedAt
+      }))
+    });
+  });
+  app.post("/api/data/records", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const b = req.body ?? {};
+    const id = makeId("doc");
+    const data = {
+      id,
+      ownerId: user.uid,
+      schoolId: user.schoolId,
+      type: String(b.type || "lesson_plan"),
+      title: String(b.title || "Untitled Document").slice(0, 300),
+      subject: String(b.subject || "").slice(0, 150),
+      grade: String(b.grade || "").slice(0, 100),
+      framework: b.framework === "OBC" ? "OBC" : "CBC",
+      ...typeof b.schemeId === "string" && b.schemeId ? { schemeId: b.schemeId.slice(0, 128) } : {},
+      ...typeof b.forecastId === "string" && b.forecastId ? { forecastId: b.forecastId.slice(0, 128) } : {},
+      ...typeof b.lessonPlanId === "string" && b.lessonPlanId ? { lessonPlanId: b.lessonPlanId.slice(0, 128) } : {},
+      ...typeof b.weekNumber === "number" ? { weekNumber: Math.max(1, Math.min(52, Math.round(b.weekNumber))) } : {},
+      ...typeof b.dayOfWeek === "string" && b.dayOfWeek ? { dayOfWeek: b.dayOfWeek.slice(0, 20) } : {},
+      needsSync: false,
+      version: 1,
+      content: b.content ?? {}
+    };
+    const saved = await appDb.upsertOwned("planningRecords", {
+      id,
+      ownerId: user.uid,
+      schoolId: user.schoolId,
+      data
+    });
+    res.status(201).json({
+      item: { ...saved.data, id: saved.id, createdAt: saved.createdAt, updatedAt: saved.updatedAt }
+    });
+  });
+  app.put("/api/data/records/:id", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const id = String(req.params.id || "");
+    const existing = await appDb.getOwned("planningRecords", id);
+    if (!existing) {
+      res.status(404).json({ error: "Record not found." });
+      return;
+    }
+    if (existing.ownerId !== user.uid && user.role !== "admin") {
+      res.status(403).json({ error: "Not allowed to update this record." });
+      return;
+    }
+    const b = req.body ?? {};
+    const title = String(b.title ?? existing.data.title ?? "Untitled").slice(0, 300);
+    const nextVersion = Math.max(1, Math.round(Number(existing.data.version) || 1) + 1);
+    const updatedData = {
+      ...existing.data,
+      title,
+      version: nextVersion,
+      content: b.content ?? existing.data.content
+    };
+    await appDb.upsertOwned("planningRecords", {
+      id,
+      ownerId: existing.ownerId,
+      schoolId: existing.schoolId || user.schoolId,
+      data: updatedData
+    });
+    let affectedCount = 0;
+    const recType = String(existing.data.type || "");
+    if (recType === "scheme" || recType === "weekly_forecast") {
+      const all = await appDb.listOwned("planningRecords", existing.ownerId, 200);
+      const impacted = all.filter(
+        (d) => d.id !== id && (recType === "scheme" && d.data.schemeId === id || recType === "weekly_forecast" && d.data.forecastId === id)
+      );
+      if (impacted.length > 0) {
+        affectedCount = impacted.length;
+        const noticeText = `Upstream ${recType === "scheme" ? "Scheme of Work" : "Weekly Forecast"} "${title}" was updated to v${nextVersion}. Review this linked document to stay aligned.`;
+        for (const dep of impacted.slice(0, 40)) {
+          await appDb.upsertOwned("planningRecords", {
+            id: dep.id,
+            ownerId: dep.ownerId,
+            schoolId: dep.schoolId || user.schoolId,
+            data: { ...dep.data, needsSync: true, syncNotice: noticeText.slice(0, 500) }
+          });
+        }
+        const ntfId = makeId("ntf");
+        await appDb.upsertOwned("notifications", {
+          id: ntfId,
+          ownerId: existing.ownerId,
+          schoolId: existing.schoolId || user.schoolId,
+          data: {
+            id: ntfId,
+            severity: "warning",
+            sourceDocId: id,
+            sourceDocType: recType,
+            sourceTitle: title,
+            affectedCount,
+            message: `${title} updated to v${nextVersion} \u2014 ${affectedCount} linked document(s) flagged for review.`,
+            dismissed: false
+          }
+        });
+      }
+    }
+    res.json({ ok: true, affectedCount, version: nextVersion });
+  });
+  app.post("/api/data/records/:id/ack-sync", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const id = String(req.params.id || "");
+    const existing = await appDb.getOwned("planningRecords", id);
+    if (!existing) {
+      res.status(404).json({ error: "Record not found." });
+      return;
+    }
+    if (existing.ownerId !== user.uid && user.role !== "admin") {
+      res.status(403).json({ error: "Not allowed." });
+      return;
+    }
+    await appDb.upsertOwned("planningRecords", {
+      id,
+      ownerId: existing.ownerId,
+      schoolId: existing.schoolId || user.schoolId,
+      data: { ...existing.data, needsSync: false, syncNotice: "" }
+    });
+    res.json({ ok: true });
+  });
+  app.delete("/api/data/records/:id", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const id = String(req.params.id || "");
+    const existing = await appDb.getOwned("planningRecords", id);
+    if (!existing) {
+      res.json({ ok: true });
+      return;
+    }
+    if (existing.ownerId !== user.uid && user.role !== "admin") {
+      res.status(403).json({ error: "Not allowed." });
+      return;
+    }
+    await appDb.deleteOwned("planningRecords", id);
+    res.json({ ok: true });
+  });
+  app.get("/api/data/notifications", requireUser, async (req, res) => {
+    const items = await appDb.listOwned("notifications", req.appUser.uid, 50);
+    res.json({
+      items: items.map((d) => ({
+        id: d.id,
+        severity: "warning",
+        title: String(d.data.sourceTitle || "Upstream Change Detected"),
+        message: String(d.data.message || ""),
+        sourceDocumentId: String(d.data.sourceDocId || ""),
+        affectedDocumentIds: [],
+        dismissed: Boolean(d.data.dismissed),
+        createdAt: d.createdAt
+      })).filter((n) => !n.dismissed)
+    });
+  });
+  app.post("/api/data/notifications/:id/dismiss", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const id = String(req.params.id || "");
+    const existing = await appDb.getOwned("notifications", id);
+    if (!existing) {
+      res.json({ ok: true });
+      return;
+    }
+    if (existing.ownerId !== user.uid && user.role !== "admin") {
+      res.status(403).json({ error: "Not allowed." });
+      return;
+    }
+    await appDb.upsertOwned("notifications", {
+      id,
+      ownerId: existing.ownerId,
+      schoolId: existing.schoolId || user.schoolId,
+      data: { ...existing.data, dismissed: true }
+    });
+    res.json({ ok: true });
+  });
+  app.get("/api/data/work-logs", requireUser, async (req, res) => {
+    const items = await appDb.listOwned("workLogs", req.appUser.uid, 200);
+    res.json({
+      items: items.map((d) => {
+        const wk = Number(d.data.weekNumber || 1);
+        return {
+          ...d.data,
+          id: d.id,
+          weekNumber: wk,
+          plannedDate: `Week ${wk}`,
+          createdAt: d.createdAt,
+          updatedAt: d.updatedAt
+        };
+      }).sort((a, b) => a.weekNumber - b.weekNumber)
+    });
+  });
+  app.post("/api/data/work-logs", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const b = req.body ?? {};
+    const id = makeId("wlog");
+    const saved = await appDb.upsertOwned("workLogs", {
+      id,
+      ownerId: user.uid,
+      schoolId: user.schoolId,
+      data: {
+        id,
+        schemeId: typeof b.schemeId === "string" ? b.schemeId.slice(0, 128) : "manual-scheme",
+        framework: b.framework === "OBC" ? "OBC" : "CBC",
+        grade: String(b.grade || "").slice(0, 100),
+        subject: String(b.subject || "").slice(0, 150),
+        term: String(b.term || "Term 1").slice(0, 20),
+        academicYear: String(b.academicYear || (/* @__PURE__ */ new Date()).getUTCFullYear()).slice(0, 20),
+        weekNumber: Math.max(1, Math.min(52, Math.round(Number(b.weekNumber) || 1))),
+        topic: String(b.topic || "Topic").slice(0, 300),
+        subTopic: String(b.subTopic || "").slice(0, 300),
+        specificOutcome: String(b.specificOutcome || "").slice(0, 1e3),
+        status: String(b.status || "planned"),
+        dateTaught: String(b.dateTaught || "").slice(0, 40),
+        challengesEncountered: String(b.challengesEncountered || "").slice(0, 1500),
+        remedialActivities: String(b.remedialActivities || "").slice(0, 1500),
+        teacherRemarks: String(b.teacherRemarks || "").slice(0, 1500)
+      }
+    });
+    res.status(201).json({
+      item: { ...saved.data, id: saved.id, createdAt: saved.createdAt, updatedAt: saved.updatedAt }
+    });
+  });
+  app.post("/api/data/work-logs/bulk", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const entries = Array.isArray((req.body ?? {}).entries) ? req.body.entries : [];
+    let count = 0;
+    for (const b of entries.slice(0, 60)) {
+      const id = makeId("wlog");
+      await appDb.upsertOwned("workLogs", {
+        id,
+        ownerId: user.uid,
+        schoolId: user.schoolId,
+        data: {
+          id,
+          schemeId: typeof b.schemeId === "string" ? b.schemeId.slice(0, 128) : "manual-scheme",
+          framework: b.framework === "OBC" ? "OBC" : "CBC",
+          grade: String(b.grade || "").slice(0, 100),
+          subject: String(b.subject || "").slice(0, 150),
+          term: String(b.term || "Term 1").slice(0, 20),
+          academicYear: String(b.academicYear || (/* @__PURE__ */ new Date()).getUTCFullYear()).slice(0, 20),
+          weekNumber: Math.max(1, Math.min(52, Math.round(Number(b.weekNumber) || 1))),
+          topic: String(b.topic || "Topic").slice(0, 300),
+          subTopic: String(b.subTopic || "").slice(0, 300),
+          specificOutcome: String(b.specificOutcome || "").slice(0, 1e3),
+          status: "planned",
+          dateTaught: "",
+          challengesEncountered: "",
+          remedialActivities: "",
+          teacherRemarks: ""
+        }
+      });
+      count++;
+    }
+    res.status(201).json({ count });
+  });
+  app.put("/api/data/work-logs/:id", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const id = String(req.params.id || "");
+    const existing = await appDb.getOwned("workLogs", id);
+    if (!existing) {
+      res.status(404).json({ error: "Work log not found." });
+      return;
+    }
+    if (existing.ownerId !== user.uid && user.role !== "admin") {
+      res.status(403).json({ error: "Not allowed." });
+      return;
+    }
+    const b = req.body ?? {};
+    await appDb.upsertOwned("workLogs", {
+      id,
+      ownerId: existing.ownerId,
+      schoolId: existing.schoolId || user.schoolId,
+      data: {
+        ...existing.data,
+        ...b.status !== void 0 ? { status: String(b.status) } : {},
+        ...b.dateTaught !== void 0 ? { dateTaught: String(b.dateTaught).slice(0, 40) } : {},
+        ...b.challengesEncountered !== void 0 ? { challengesEncountered: String(b.challengesEncountered).slice(0, 1500) } : {},
+        ...b.remedialActivities !== void 0 ? { remedialActivities: String(b.remedialActivities).slice(0, 1500) } : {},
+        ...b.teacherRemarks !== void 0 ? { teacherRemarks: String(b.teacherRemarks).slice(0, 1500) } : {},
+        ...b.topic !== void 0 ? { topic: String(b.topic).slice(0, 300) } : {},
+        ...b.subTopic !== void 0 ? { subTopic: String(b.subTopic).slice(0, 300) } : {},
+        ...b.specificOutcome !== void 0 ? { specificOutcome: String(b.specificOutcome).slice(0, 1e3) } : {}
+      }
+    });
+    res.json({ ok: true });
+  });
+  app.delete("/api/data/work-logs/:id", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const id = String(req.params.id || "");
+    const existing = await appDb.getOwned("workLogs", id);
+    if (!existing) {
+      res.json({ ok: true });
+      return;
+    }
+    if (existing.ownerId !== user.uid && user.role !== "admin") {
+      res.status(403).json({ error: "Not allowed." });
+      return;
+    }
+    await appDb.deleteOwned("workLogs", id);
+    res.json({ ok: true });
+  });
+  app.get("/api/schools/:schoolId/members", requireAdmin, async (req, res) => {
+    const schoolId = sanitizeId(String(req.params.schoolId || req.appUser.schoolId), "school");
+    const members = await appDb.listSchoolMembers(schoolId);
+    res.json({
+      items: members.map((m) => ({
+        uid: String(m.data.uid || m.id),
+        schoolId: String(m.data.schoolId || schoolId),
+        displayName: String(m.data.displayName || "Educator"),
+        email: String(m.data.email || ""),
+        role: m.data.role === "admin" ? "admin" : "teacher",
+        status: m.data.status === "inactive" ? "inactive" : "active",
+        createdAt: m.createdAt,
+        updatedAt: m.updatedAt
+      }))
+    });
+  });
+  app.put("/api/schools/:schoolId/members/:memberUid", requireAdmin, async (req, res) => {
+    const schoolId = sanitizeId(String(req.params.schoolId || ""), "school");
+    const memberUid = String(req.params.memberUid || "");
+    const b = req.body ?? {};
+    const role = b.role === "admin" ? "admin" : "teacher";
+    const status = b.status === "inactive" ? "inactive" : "active";
+    const existing = await appDb.findUserByUid(memberUid);
+    if (existing) {
+      await appDb.updateUserProfile(memberUid, { role });
+    }
+    await appDb.upsertSchoolMember(schoolId, memberUid, {
+      uid: memberUid,
+      schoolId,
+      displayName: existing?.teacherName || "Educator",
+      email: existing?.email || "",
+      role,
+      status
+    });
+    res.json({ ok: true });
+  });
+  app.post("/api/data/curriculum-mirror", requireAdmin, async (req, res) => {
+    const b = req.body ?? {};
+    const id = sanitizeId(String(b.id || ""), "cur");
+    await appDb.upsertDoc("curriculumMirror", id, b);
+    res.json({ ok: true });
+  });
+  app.get("/api/billing/packages", requireUser, async (_req, res) => {
+    const items = await appDb.listDocs("packages");
+    res.json({
+      items: items.map((d) => ({ ...d.data, id: d.id, createdAt: d.createdAt, updatedAt: d.updatedAt }))
+    });
+  });
+  app.post("/api/billing/packages", requireAdmin, async (req, res) => {
+    const b = req.body ?? {};
+    const id = sanitizeId(String(b.id || b.name || "pkg"), "pkg");
+    const saved = await appDb.upsertDoc("packages", id, { ...b, id });
+    res.json({ item: { ...saved.data, id: saved.id, createdAt: saved.createdAt, updatedAt: saved.updatedAt } });
+  });
+  app.post("/api/billing/packages/seed", requireAdmin, async (req, res) => {
+    const list = Array.isArray((req.body ?? {}).packages) ? req.body.packages : [];
+    for (const pkg of list.slice(0, 30)) {
+      const id = sanitizeId(String(pkg.id || pkg.name || "pkg"), "pkg");
+      await appDb.upsertDoc("packages", id, { ...pkg, id });
+    }
+    res.json({ count: list.length });
+  });
+  app.delete("/api/billing/packages/:id", requireAdmin, async (req, res) => {
+    await appDb.deleteDoc("packages", sanitizeId(String(req.params.id || ""), "pkg"));
+    res.json({ ok: true });
+  });
+  app.get("/api/billing/config", requireUser, async (_req, res) => {
+    const doc = await appDb.getDoc("billingConfig", "default");
+    res.json({ item: doc ? { ...doc.data, id: "default", updatedAt: doc.updatedAt } : null });
+  });
+  app.put("/api/billing/config", requireAdmin, async (req, res) => {
+    const b = req.body ?? {};
+    const saved = await appDb.upsertDoc("billingConfig", "default", { ...b, id: "default" });
+    setRequirePaidAccess(Boolean(b.requirePaidAccess));
+    res.json({ item: { ...saved.data, id: "default", updatedAt: saved.updatedAt } });
+  });
+  app.get("/api/billing/my-subscription", requireUser, async (req, res) => {
+    const doc = await appDb.getDoc("subscriptions", req.appUser.uid);
+    res.json({ item: doc ? { ...doc.data, uid: doc.id, createdAt: doc.createdAt, updatedAt: doc.updatedAt } : null });
+  });
+  app.get("/api/billing/subscribers", requireAdmin, async (_req, res) => {
+    const users = await appDb.listUsers();
+    res.json({
+      items: users.map((u) => ({
+        uid: u.uid,
+        email: u.email,
+        teacherName: u.teacherName,
+        role: u.role,
+        schoolId: u.schoolId,
+        schoolName: u.schoolName
+      }))
+    });
+  });
+  app.get("/api/billing/subscriptions", requireAdmin, async (_req, res) => {
+    const items = await appDb.listDocs("subscriptions");
+    res.json({
+      items: items.map((d) => ({ ...d.data, uid: d.id, createdAt: d.createdAt, updatedAt: d.updatedAt }))
+    });
+  });
+  app.put("/api/billing/subscriptions/:uid", requireAdmin, async (req, res) => {
+    const uid = String(req.params.uid || "");
+    const b = req.body ?? {};
+    const saved = await appDb.upsertDoc("subscriptions", uid, { ...b, uid });
+    syncServerSubscription(toSubSnapshot(uid, saved.data));
+    res.json({ item: { ...saved.data, uid, createdAt: saved.createdAt, updatedAt: saved.updatedAt } });
+  });
+  app.delete("/api/billing/subscriptions/:uid", requireAdmin, async (req, res) => {
+    const uid = String(req.params.uid || "");
+    await appDb.deleteDoc("subscriptions", uid);
+    removeServerSubscription(uid);
+    res.json({ ok: true });
+  });
+  app.get("/api/billing/payments/mine", requireUser, async (req, res) => {
+    const items = await appDb.listPayments(req.appUser.uid);
+    res.json({
+      items: items.map((d) => ({ ...d.data, id: d.id, createdAt: d.createdAt, updatedAt: d.updatedAt }))
+    });
+  });
+  app.get("/api/billing/payments", requireAdmin, async (_req, res) => {
+    const items = await appDb.listPayments();
+    res.json({
+      items: items.map((d) => ({ ...d.data, id: d.id, createdAt: d.createdAt, updatedAt: d.updatedAt }))
+    });
+  });
+  app.post("/api/billing/payments", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const b = req.body ?? {};
+    const id = makeId("pay");
+    const schoolId = sanitizeId(String(b.schoolId || user.schoolId), "default-school");
+    const saved = await appDb.upsertPayment({
+      id,
+      userId: user.uid,
+      schoolId,
+      data: {
+        ...b,
+        id,
+        userId: user.uid,
+        userEmail: user.email,
+        userName: String(b.userName || user.teacherName).slice(0, 150),
+        schoolId,
+        status: "pending"
+      }
+    });
+    res.status(201).json({
+      item: { ...saved.data, id: saved.id, createdAt: saved.createdAt, updatedAt: saved.updatedAt }
+    });
+  });
+  app.post("/api/billing/payments/:id/approve", requireAdmin, async (req, res) => {
+    const id = String(req.params.id || "");
+    const existing = await appDb.getPayment(id);
+    if (!existing) {
+      res.status(404).json({ error: "Payment not found." });
+      return;
+    }
+    const b = req.body ?? {};
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const updatedPay = {
+      ...existing.data,
+      status: "verified",
+      reviewedBy: req.appUser.email,
+      reviewedAt: now,
+      reviewNote: String(b.reviewNote || "").slice(0, 500)
+    };
+    await appDb.upsertPayment({
+      id,
+      userId: existing.userId || String(existing.data.userId || ""),
+      schoolId: existing.schoolId || String(existing.data.schoolId || "default-school"),
+      data: updatedPay
+    });
+    if (b.subscription && typeof b.subscription === "object") {
+      const subData = b.subscription;
+      const subUid = String(subData.uid || existing.userId || existing.data.userId || "");
+      if (subUid) {
+        const savedSub = await appDb.upsertDoc("subscriptions", subUid, { ...subData, uid: subUid });
+        syncServerSubscription(toSubSnapshot(subUid, savedSub.data));
+      }
+    }
+    res.json({ ok: true });
+  });
+  app.post("/api/billing/payments/:id/reject", requireAdmin, async (req, res) => {
+    const id = String(req.params.id || "");
+    const existing = await appDb.getPayment(id);
+    if (!existing) {
+      res.status(404).json({ error: "Payment not found." });
+      return;
+    }
+    const b = req.body ?? {};
+    await appDb.upsertPayment({
+      id,
+      userId: existing.userId || String(existing.data.userId || ""),
+      schoolId: existing.schoolId || String(existing.data.schoolId || "default-school"),
+      data: {
+        ...existing.data,
+        status: "rejected",
+        reviewedBy: req.appUser.email,
+        reviewedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        reviewNote: String(b.reviewNote || "Transaction could not be verified.").slice(0, 500)
+      }
+    });
+    res.json({ ok: true });
+  });
+  app.post("/api/billing/usage", requireUser, async (req, res) => {
+    const user = req.appUser;
+    const b = req.body ?? {};
+    const periodKey = currentPeriodKey();
+    await appDb.logUsage({
+      id: makeId("use"),
+      userId: user.uid,
+      periodKey,
+      data: {
+        userId: user.uid,
+        action: b.action === "refine" ? "refine" : "generate",
+        docType: String(b.docType || "lesson_plan"),
+        framework: b.framework === "OBC" ? "OBC" : "CBC",
+        periodKey
+      }
+    });
+    res.json({ ok: true });
+  });
+  app.get("/api/billing/usage/count", requireUser, async (req, res) => {
+    const count = await appDb.countUsage(req.appUser.uid, currentPeriodKey());
+    res.json({ count });
+  });
+}
+
+// server/curriculumDb.ts
+import crypto4 from "crypto";
+import fs3 from "fs";
+import path4 from "path";
 
 // src/data/zambiaCurriculum.ts
 var ZAMBIAN_GRADES = [
@@ -2328,21 +4259,21 @@ var INITIAL_SAVED_DOCUMENTS = [
 ];
 
 // server/curriculumDb.ts
-var DATA_DIR = path2.resolve(APP_ROOT, "data");
-var DB_PATH = path2.join(DATA_DIR, "curriculum-db.json");
-var ADMIN_AUTH_PATH = path2.join(DATA_DIR, "admin-auth.json");
-var UPLOAD_DIR = path2.resolve(APP_ROOT, "uploads", "curriculum");
-var SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
+var DATA_DIR2 = path4.resolve(APP_ROOT, "data");
+var DB_PATH = path4.join(DATA_DIR2, "curriculum-db.json");
+var ADMIN_AUTH_PATH = path4.join(DATA_DIR2, "admin-auth.json");
+var UPLOAD_DIR = path4.resolve(APP_ROOT, "uploads", "curriculum");
+var SESSION_TTL_MS2 = 12 * 60 * 60 * 1e3;
 var sessions = /* @__PURE__ */ new Map();
 function ensureDirs() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  fs3.mkdirSync(DATA_DIR2, { recursive: true });
+  fs3.mkdirSync(UPLOAD_DIR, { recursive: true });
 }
 function atomicWriteJson(targetPath, data) {
   ensureDirs();
-  const tmpPath = `${targetPath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-  fs.renameSync(tmpPath, targetPath);
+  const tmpPath = `${targetPath}.${crypto4.randomBytes(6).toString("hex")}.tmp`;
+  fs3.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+  fs3.renameSync(tmpPath, targetPath);
 }
 function slug(value) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
@@ -2461,13 +4392,13 @@ var CurriculumDatabase = class {
     this.data = this.load();
   }
   load() {
-    if (!fs.existsSync(DB_PATH)) {
+    if (!fs3.existsSync(DB_PATH)) {
       const seeded2 = buildSeedDatabase();
       atomicWriteJson(DB_PATH, seeded2);
       return seeded2;
     }
     try {
-      const raw = JSON.parse(fs.readFileSync(DB_PATH, "utf-8"));
+      const raw = JSON.parse(fs3.readFileSync(DB_PATH, "utf-8"));
       if (raw && Array.isArray(raw.records) && Array.isArray(raw.documents)) {
         let migrated = false;
         const records = raw.records.map((r) => {
@@ -2494,7 +4425,7 @@ var CurriculumDatabase = class {
       this.data.history = [];
     }
     this.data.history.unshift({
-      id: `aud-${crypto.randomBytes(5).toString("hex")}`,
+      id: `aud-${crypto4.randomBytes(5).toString("hex")}`,
       action,
       summary,
       recordId: opts?.recordId,
@@ -2813,7 +4744,7 @@ var CurriculumDatabase = class {
     const created = [];
     let duplicateCount = 0;
     for (const item of items) {
-      const id = `cur-${slug(item.subject)}-${crypto.randomBytes(4).toString("hex")}`;
+      const id = `cur-${slug(item.subject)}-${crypto4.randomBytes(4).toString("hex")}`;
       const dup = this.findDuplicate({
         framework: item.framework,
         grade: item.grade,
@@ -2936,7 +4867,7 @@ var CurriculumDatabase = class {
     if (idx < 0) return null;
     const current = this.data.records[idx];
     const sIdx = current.subtopics.length + 1;
-    const subId = `${current.id}-s${sIdx}-${crypto.randomBytes(2).toString("hex")}`;
+    const subId = `${current.id}-s${sIdx}-${crypto4.randomBytes(2).toString("hex")}`;
     const subCode = payload.code?.trim() || `${current.topicCode || "1"}.${sIdx}`;
     const outcomes = payload.outcomeDescription?.trim() ? [
       {
@@ -3116,30 +5047,30 @@ var CurriculumDatabase = class {
 };
 var curriculumDb = new CurriculumDatabase();
 function hashPasscode(passcode, salt) {
-  const s = salt ?? crypto.randomBytes(16).toString("hex");
-  const derived = crypto.scryptSync(passcode, s, 32).toString("hex");
+  const s = salt ?? crypto4.randomBytes(16).toString("hex");
+  const derived = crypto4.scryptSync(passcode, s, 32).toString("hex");
   return `${s}:${derived}`;
 }
 function verifyHash(passcode, stored) {
   const parts = stored.split(":");
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;
-  const derivedHex = crypto.scryptSync(passcode, salt, 32).toString("hex");
+  const derivedHex = crypto4.scryptSync(passcode, salt, 32).toString("hex");
   const a = Buffer.from(derivedHex, "hex");
   const b = Buffer.from(expectedHex, "hex");
   if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  return crypto4.timingSafeEqual(a, b);
 }
 function timingSafeTextEqual(a, b) {
-  const ha = crypto.createHash("sha256").update(a).digest();
-  const hb = crypto.createHash("sha256").update(b).digest();
-  return crypto.timingSafeEqual(ha, hb);
+  const ha = crypto4.createHash("sha256").update(a).digest();
+  const hb = crypto4.createHash("sha256").update(b).digest();
+  return crypto4.timingSafeEqual(ha, hb);
 }
 function getAdminAuthStatus() {
   if (process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0) {
     return { configured: true, mode: "env" };
   }
-  if (fs.existsSync(ADMIN_AUTH_PATH)) {
+  if (fs3.existsSync(ADMIN_AUTH_PATH)) {
     return { configured: true, mode: "claimed" };
   }
   return { configured: false, mode: "unclaimed" };
@@ -3169,11 +5100,11 @@ function verifyAdminLogin(passcode) {
     }
     return null;
   }
-  if (!fs.existsSync(ADMIN_AUTH_PATH)) {
+  if (!fs3.existsSync(ADMIN_AUTH_PATH)) {
     return null;
   }
   try {
-    const stored = JSON.parse(fs.readFileSync(ADMIN_AUTH_PATH, "utf-8"));
+    const stored = JSON.parse(fs3.readFileSync(ADMIN_AUTH_PATH, "utf-8"));
     if (stored.passcodeHash && verifyHash(clean, stored.passcodeHash)) {
       return issueAdminSession("Curriculum Administrator");
     }
@@ -3183,11 +5114,11 @@ function verifyAdminLogin(passcode) {
   return null;
 }
 function issueAdminSession(label) {
-  const token = crypto.randomBytes(32).toString("hex");
+  const token = crypto4.randomBytes(32).toString("hex");
   sessions.set(token, {
     token,
     label,
-    expiresAt: Date.now() + SESSION_TTL_MS
+    expiresAt: Date.now() + SESSION_TTL_MS2
   });
   return { token };
 }
@@ -3207,236 +5138,6 @@ function revokeAdminToken(authHeader) {
   if (!authHeader || !authHeader.startsWith("Bearer ")) return;
   const token = authHeader.slice(7).trim();
   sessions.delete(token);
-}
-
-// server/billingGate.ts
-import crypto2 from "node:crypto";
-import fs2 from "node:fs";
-import path3 from "node:path";
-var DATA_DIR2 = path3.resolve(APP_ROOT, "data");
-var STORE_PATH = path3.join(DATA_DIR2, "billing-gate.json");
-function getPeriodKey(date = /* @__PURE__ */ new Date()) {
-  const y = date.getUTCFullYear();
-  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
-  return `${y}-${m}`;
-}
-function defaultStore() {
-  return {
-    requirePaidAccess: false,
-    subscriptions: {},
-    usage: {},
-    webhookReceipts: []
-  };
-}
-var cachedStore = null;
-function loadStore() {
-  if (cachedStore) return cachedStore;
-  try {
-    if (fs2.existsSync(STORE_PATH)) {
-      const raw = fs2.readFileSync(STORE_PATH, "utf8");
-      const parsed = JSON.parse(raw);
-      cachedStore = {
-        requirePaidAccess: Boolean(parsed.requirePaidAccess),
-        subscriptions: parsed.subscriptions && typeof parsed.subscriptions === "object" ? parsed.subscriptions : {},
-        usage: parsed.usage && typeof parsed.usage === "object" ? parsed.usage : {},
-        webhookReceipts: Array.isArray(parsed.webhookReceipts) ? parsed.webhookReceipts.slice(-200) : []
-      };
-      return cachedStore;
-    }
-  } catch (err) {
-    console.warn("Warning: Could not read data/billing-gate.json, starting fresh:", err);
-  }
-  cachedStore = defaultStore();
-  return cachedStore;
-}
-function saveStore(store) {
-  try {
-    if (!fs2.existsSync(DATA_DIR2)) {
-      fs2.mkdirSync(DATA_DIR2, { recursive: true });
-    }
-    const tmp = `${STORE_PATH}.tmp`;
-    fs2.writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
-    fs2.renameSync(tmp, STORE_PATH);
-  } catch (err) {
-    console.warn("Warning: Could not persist data/billing-gate.json:", err);
-  }
-}
-function getUserUsageCount(uid, periodKey = getPeriodKey()) {
-  const store = loadStore();
-  return Number(store.usage[`${uid}:${periodKey}`] || 0);
-}
-function recordUserUsage(uid) {
-  const store = loadStore();
-  const key = `${uid}:${getPeriodKey()}`;
-  const next = Number(store.usage[key] || 0) + 1;
-  store.usage[key] = next;
-  saveStore(store);
-  return next;
-}
-function setRequirePaidAccess(enabled) {
-  const store = loadStore();
-  store.requirePaidAccess = Boolean(enabled);
-  saveStore(store);
-  return store.requirePaidAccess;
-}
-function syncServerSubscription(snapshot) {
-  const store = loadStore();
-  store.subscriptions[snapshot.uid] = {
-    uid: String(snapshot.uid).slice(0, 128),
-    email: String(snapshot.email || "").slice(0, 200),
-    packageId: String(snapshot.packageId).slice(0, 128),
-    packageName: String(snapshot.packageName).slice(0, 100),
-    status: snapshot.status,
-    expiresAt: snapshot.expiresAt,
-    monthlyAiQuota: Math.max(0, Math.min(1e5, Math.round(Number(snapshot.monthlyAiQuota) || 0))),
-    unlimitedAi: Boolean(snapshot.unlimitedAi),
-    allowedFrameworks: Array.isArray(snapshot.allowedFrameworks) ? snapshot.allowedFrameworks.filter((f) => f === "CBC" || f === "OBC") : ["CBC", "OBC"],
-    allowedDocTypes: Array.isArray(snapshot.allowedDocTypes) ? snapshot.allowedDocTypes.slice(0, 12) : [],
-    allowWordExport: Boolean(snapshot.allowWordExport),
-    allowRecordsOfWork: Boolean(snapshot.allowRecordsOfWork),
-    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  saveStore(store);
-}
-function removeServerSubscription(uid) {
-  const store = loadStore();
-  if (uid in store.subscriptions) {
-    delete store.subscriptions[uid];
-    saveStore(store);
-  }
-}
-function checkUserEntitlement(params) {
-  const store = loadStore();
-  const usedThisMonth = getUserUsageCount(params.uid);
-  const sub = store.subscriptions[params.uid] || null;
-  if (params.isAdmin) {
-    return {
-      allowed: true,
-      usedThisMonth,
-      requirePaidAccess: store.requirePaidAccess,
-      subscription: sub
-    };
-  }
-  if (!store.requirePaidAccess) {
-    return {
-      allowed: true,
-      usedThisMonth,
-      requirePaidAccess: false,
-      subscription: sub
-    };
-  }
-  if (!sub) {
-    return {
-      allowed: false,
-      statusCode: 402,
-      code: "SUBSCRIPTION_REQUIRED",
-      error: "An active subscription package is required to generate AI documents. Open Plans & Billing to pay via Mobile Money (MTN MoMo, Airtel Money, or Zamtel Kwacha) or contact your administrator.",
-      usedThisMonth,
-      requirePaidAccess: true,
-      subscription: null
-    };
-  }
-  if (sub.status === "suspended") {
-    return {
-      allowed: false,
-      statusCode: 402,
-      code: "SUBSCRIPTION_SUSPENDED",
-      error: "Your subscription access is currently suspended. Please contact your administrator.",
-      usedThisMonth,
-      requirePaidAccess: true,
-      subscription: sub
-    };
-  }
-  const expiryMs = Date.parse(sub.expiresAt);
-  if (sub.status === "expired" || Number.isNaN(expiryMs) || expiryMs <= Date.now()) {
-    return {
-      allowed: false,
-      statusCode: 402,
-      code: "SUBSCRIPTION_EXPIRED",
-      error: `Your "${sub.packageName}" package has expired. Please renew via Mobile Money in Plans & Billing to restore AI document generation.`,
-      usedThisMonth,
-      requirePaidAccess: true,
-      subscription: sub
-    };
-  }
-  if (params.framework && sub.allowedFrameworks.length > 0 && !sub.allowedFrameworks.includes(params.framework)) {
-    return {
-      allowed: false,
-      statusCode: 403,
-      code: "FRAMEWORK_NOT_INCLUDED",
-      error: `Your "${sub.packageName}" package does not include ${params.framework} planning. Please upgrade in Plans & Billing.`,
-      usedThisMonth,
-      requirePaidAccess: true,
-      subscription: sub
-    };
-  }
-  if (params.action === "generate" && params.docType && sub.allowedDocTypes.length > 0 && !sub.allowedDocTypes.includes(params.docType)) {
-    return {
-      allowed: false,
-      statusCode: 403,
-      code: "DOCTYPE_NOT_INCLUDED",
-      error: `Your "${sub.packageName}" package does not include this document type. Please upgrade in Plans & Billing.`,
-      usedThisMonth,
-      requirePaidAccess: true,
-      subscription: sub
-    };
-  }
-  if (!sub.unlimitedAi && usedThisMonth >= sub.monthlyAiQuota) {
-    return {
-      allowed: false,
-      statusCode: 429,
-      code: "AI_QUOTA_EXCEEDED",
-      error: `You have reached your monthly AI generation limit (${sub.monthlyAiQuota} documents) for "${sub.packageName}". Please upgrade in Plans & Billing or wait until next month.`,
-      usedThisMonth,
-      requirePaidAccess: true,
-      subscription: sub
-    };
-  }
-  return {
-    allowed: true,
-    usedThisMonth,
-    requirePaidAccess: true,
-    subscription: sub
-  };
-}
-function getBillingGateSummary() {
-  const store = loadStore();
-  const periodKey = getPeriodKey();
-  const totalAiThisMonth = Object.entries(store.usage).filter(([k]) => k.endsWith(`:${periodKey}`)).reduce((sum, [, count]) => sum + Number(count || 0), 0);
-  const webhookSecret = (process.env.MOMO_WEBHOOK_SECRET || "").trim();
-  return {
-    requirePaidAccess: store.requirePaidAccess,
-    syncedSubscriptions: Object.keys(store.subscriptions).length,
-    totalAiThisMonth,
-    periodKey,
-    webhookConfigured: webhookSecret.length >= 16,
-    gatewayProvider: (process.env.MOMO_PROVIDER || "").trim() || "manual_verification",
-    recentWebhookReceipts: store.webhookReceipts.slice(-20).reverse()
-  };
-}
-function verifyWebhookSignature(rawBody, signatureHeader) {
-  const secret = (process.env.MOMO_WEBHOOK_SECRET || "").trim();
-  if (secret.length < 16 || !signatureHeader) return false;
-  const expected = crypto2.createHmac("sha256", secret).update(rawBody).digest("hex");
-  const provided = signatureHeader.replace(/^sha256=/i, "").trim();
-  const bufA = Buffer.from(expected, "utf8");
-  const bufB = Buffer.from(provided, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto2.timingSafeEqual(bufA, bufB);
-}
-function recordWebhookReceipt(entry) {
-  const store = loadStore();
-  store.webhookReceipts.push({
-    reference: String(entry.reference || "").slice(0, 80),
-    provider: String(entry.provider || "").slice(0, 40),
-    amountZmw: Math.max(0, Math.round(Number(entry.amountZmw) || 0)),
-    status: String(entry.status || "received").slice(0, 40),
-    receivedAt: (/* @__PURE__ */ new Date()).toISOString()
-  });
-  if (store.webhookReceipts.length > 200) {
-    store.webhookReceipts = store.webhookReceipts.slice(-200);
-  }
-  saveStore(store);
 }
 
 // server/documentExtractor.ts
@@ -3880,19 +5581,19 @@ ${extractedText.slice(0, 55e3)}`,
 }
 
 // server/planningDb.ts
-import crypto3 from "crypto";
-import fs3 from "fs";
-import path4 from "path";
-var DATA_DIR3 = path4.resolve(APP_ROOT, "data");
-var PLANNING_DB_PATH = path4.join(DATA_DIR3, "planning-db.json");
+import crypto5 from "crypto";
+import fs4 from "fs";
+import path5 from "path";
+var DATA_DIR3 = path5.resolve(APP_ROOT, "data");
+var PLANNING_DB_PATH = path5.join(DATA_DIR3, "planning-db.json");
 function ensureDir() {
-  fs3.mkdirSync(DATA_DIR3, { recursive: true });
+  fs4.mkdirSync(DATA_DIR3, { recursive: true });
 }
 function atomicWriteJson2(targetPath, data) {
   ensureDir();
-  const tmpPath = `${targetPath}.${crypto3.randomBytes(6).toString("hex")}.tmp`;
-  fs3.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-  fs3.renameSync(tmpPath, targetPath);
+  const tmpPath = `${targetPath}.${crypto5.randomBytes(6).toString("hex")}.tmp`;
+  fs4.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+  fs4.renameSync(tmpPath, targetPath);
 }
 function deriveTitle(doc) {
   if (doc.kind === "individual_work_plan") {
@@ -3922,7 +5623,7 @@ var PlanningDatabase = class {
     this.rebuildIndexes();
   }
   load() {
-    if (!fs3.existsSync(PLANNING_DB_PATH)) {
+    if (!fs4.existsSync(PLANNING_DB_PATH)) {
       const seeded = {
         version: 1,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -3938,7 +5639,7 @@ var PlanningDatabase = class {
       return seeded;
     }
     try {
-      const raw = JSON.parse(fs3.readFileSync(PLANNING_DB_PATH, "utf-8"));
+      const raw = JSON.parse(fs4.readFileSync(PLANNING_DB_PATH, "utf-8"));
       if (raw && Array.isArray(raw.records)) {
         return {
           version: raw.version || 1,
@@ -4027,7 +5728,7 @@ var PlanningDatabase = class {
     const validForecastId = input.forecastId && this.recordIndex.has(input.forecastId) ? input.forecastId : void 0;
     const validLessonPlanId = input.lessonPlanId && this.recordIndex.has(input.lessonPlanId) ? input.lessonPlanId : void 0;
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const id = input.id && input.id.trim() ? input.id.trim() : `doc-${input.type}-${crypto3.randomBytes(5).toString("hex")}`;
+    const id = input.id && input.id.trim() ? input.id.trim() : `doc-${input.type}-${crypto5.randomBytes(5).toString("hex")}`;
     const existing = this.recordIndex.get(id);
     if (existing) {
       return this.updateRecord(id, {
@@ -4110,7 +5811,7 @@ var PlanningDatabase = class {
       }
       if (affectedIds.length > 0) {
         notification = {
-          id: `ntf-${crypto3.randomBytes(5).toString("hex")}`,
+          id: `ntf-${crypto5.randomBytes(5).toString("hex")}`,
           severity: "warning",
           title: "Scheme of Work Updated \u2014 Linked Plans Affected",
           message: `"${updated.title}" (v${nextVersion}) was modified. ${affectedIds.length} linked weekly forecast(s) / lesson plan(s) may need review.`,
@@ -4138,7 +5839,7 @@ var PlanningDatabase = class {
       }
       if (affectedIds.length > 0) {
         notification = {
-          id: `ntf-${crypto3.randomBytes(5).toString("hex")}`,
+          id: `ntf-${crypto5.randomBytes(5).toString("hex")}`,
           severity: "info",
           title: "Weekly Forecast Updated \u2014 Lesson Plans Affected",
           message: `"${updated.title}" (v${nextVersion}) was updated. ${affectedIds.length} linked lesson plan(s) have been flagged for review.`,
@@ -4227,7 +5928,7 @@ var PlanningDatabase = class {
       if (existing) continue;
       const matchedForecast = forecastByWeek.get(row.week);
       const entry = {
-        id: `rowlog-${crypto3.randomBytes(5).toString("hex")}`,
+        id: `rowlog-${crypto5.randomBytes(5).toString("hex")}`,
         schemeId,
         forecastId: matchedForecast?.id,
         framework: scheme.framework,
@@ -4261,7 +5962,7 @@ var PlanningDatabase = class {
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const entry = {
       ...input,
-      id: `rowlog-${crypto3.randomBytes(5).toString("hex")}`,
+      id: `rowlog-${crypto5.randomBytes(5).toString("hex")}`,
       createdAt: now,
       updatedAt: now
     };
@@ -4321,56 +6022,26 @@ var planningDb = new PlanningDatabase();
 
 // server.ts
 var __filename = fileURLToPath2(import.meta.url);
-var __dirname = path5.dirname(__filename);
-dotenv.config({ path: path5.resolve(__dirname, ".env") });
+var __dirname = path6.dirname(__filename);
+dotenv.config({ path: path6.resolve(__dirname, ".env") });
 dotenv.config();
 var RAW_PORT = (process.env.PORT || "").trim();
 var PORT = RAW_PORT ? /^\d+$/.test(RAW_PORT) ? Number(RAW_PORT) : RAW_PORT : 3e3;
 var MODEL_NAME = "gemini-helium";
 var CDC_BASE_URL = "https://library.cdcrepository.info";
-var CDC_CACHE_DIR = path5.resolve(__dirname, ".cdc-cache");
-var STATIC_CATALOG_PATH = fs4.existsSync(path5.resolve(__dirname, "src/data/cdcLibraryCatalog.json")) ? path5.resolve(__dirname, "src/data/cdcLibraryCatalog.json") : path5.resolve(__dirname, "data/cdcLibraryCatalog.json");
-var INITIAL_ADMIN_EMAIL = "rynzulu@gmail.com";
-function getFirebaseProjectId() {
-  try {
-    const cfgPath = path5.resolve(__dirname, "firebase-applet-config.json");
-    if (!fs4.existsSync(cfgPath)) return null;
-    const raw = JSON.parse(fs4.readFileSync(cfgPath, "utf-8"));
-    const pid = raw?.projectId?.trim();
-    if (!pid || pid === "remixed-project-id") return null;
-    return pid;
-  } catch {
-    return null;
-  }
-}
-var FIREBASE_PROJECT_ID = getFirebaseProjectId();
-var firebaseAuthVerifier = null;
-if (FIREBASE_PROJECT_ID) {
-  try {
-    const fbApp = getApps().length ? getApp() : initFirebaseAdminApp({ projectId: FIREBASE_PROJECT_ID });
-    firebaseAuthVerifier = getFirebaseAdminAuth(fbApp);
-  } catch (err) {
-    console.warn("Firebase token verifier init skipped:", err);
-  }
-}
-async function verifyFirebaseBearer(authHeader) {
-  if (!firebaseAuthVerifier || !authHeader || !authHeader.startsWith("Bearer ")) return null;
-  const token = authHeader.slice(7).trim();
-  if (!token || token.split(".").length !== 3) return null;
-  try {
-    const decoded = await firebaseAuthVerifier.verifyIdToken(token);
-    const email = (decoded.email || "").toLowerCase();
-    const emailVerified = Boolean(decoded.email_verified);
-    if (!decoded.uid || !emailVerified) return null;
-    return {
-      uid: decoded.uid,
-      email,
-      emailVerified,
-      isAdmin: email === INITIAL_ADMIN_EMAIL.toLowerCase()
-    };
-  } catch {
-    return null;
-  }
+var CDC_CACHE_DIR = path6.resolve(__dirname, ".cdc-cache");
+var STATIC_CATALOG_PATH = fs5.existsSync(path6.resolve(__dirname, "src/data/cdcLibraryCatalog.json")) ? path6.resolve(__dirname, "src/data/cdcLibraryCatalog.json") : path6.resolve(__dirname, "data/cdcLibraryCatalog.json");
+async function verifyAppCaller(req) {
+  const { token } = extractSessionToken(req);
+  if (!token) return null;
+  const user = await appDb.validateSession(token);
+  if (!user) return null;
+  return {
+    uid: user.uid,
+    email: user.email,
+    emailVerified: true,
+    isAdmin: user.role === "admin"
+  };
 }
 var ALLOWED_DOC_TYPES = [
   "individual_work_plan",
@@ -4403,7 +6074,7 @@ var upload = multer({
     // 20 MB
   },
   fileFilter: (_req, file, cb) => {
-    const ext = path5.extname(file.originalname || "").toLowerCase();
+    const ext = path6.extname(file.originalname || "").toLowerCase();
     if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
       cb(new Error("Only PDF (.pdf), Word (.docx), and Excel (.xlsx) files are allowed."));
       return;
@@ -5005,15 +6676,25 @@ ${contextBlock} ${notesBlock}`;
       { length: weeksCount },
       (_, i) => `Week ${i + 1}: ${formatWeekDateRange(termStartDate, i)}`
     ).join("; ");
-    const isFullTerm = !topic || topic.toLowerCase().includes("full syllabus");
-    return `Generate a complete, professional Zambian SCHEME OF WORK in JSON with EXACTLY ${weeksCount} sequential rows (week 1 to ${weeksCount}) covering the 11 required columns:
+    const weeklyPlan = Array.isArray(payload.weeklyTopicPlan) ? payload.weeklyTopicPlan.filter((w) => w && w.week >= 1 && w.week <= weeksCount && w.topic.trim()) : [];
+    const hasTeacherWeeklyPlan = weeklyPlan.length > 0;
+    const weeklyPlanBlock = hasTeacherWeeklyPlan ? `TEACHER'S EXACT PER-WEEK TOPIC ASSIGNMENTS (STRICTLY FOLLOW \u2014 DO NOT REDISTRIBUTE OR SWAP):
+${Array.from({ length: weeksCount }, (_, i) => {
+      const wk = i + 1;
+      const assigned = weeklyPlan.find((w) => w.week === wk);
+      if (!assigned) {
+        return `- Week ${wk}: [Leave BLANK / "" \u2014 topic to be selected by teacher]`;
+      }
+      return assigned.isMilestone ? `- Week ${wk}: MILESTONE -> "${assigned.topic}" (set isMilestoneRow: true, milestoneLabel: "${assigned.topic}")` : `- Week ${wk}: "${assigned.topic}"`;
+    }).join("\n")}` : `NO per-week topics were pre-assigned by the teacher. DO NOT distribute all syllabus topics evenly across weeks. Only use selected topic(s): ${topic && !topic.toLowerCase().includes("teacher-selected") && !topic.toLowerCase().includes("full syllabus") ? `${topic}${subTopic ? ` (${subTopic})` : ""}` : 'leave unassigned teaching weeks blank ("") so the teacher can choose the exact topic per week'}.`;
+    return `Generate a clean, practical Zambian SCHEME OF WORK in JSON with EXACTLY ${weeksCount} sequential rows (week 1 to ${weeksCount}) covering the 11 required columns:
 1. Week (week)
 2. Date (date \u2014 use these exact ranges: ${weekDates})
 3. Topic (topic \u2014 preserve exact syllabus numbering from the Official Curriculum Context below)
 4. Subtopic (subTopic)
 5. Specific outcome or competency (specificOutcome AND mirror into specificCompetences)
-6. Content (content \u2014 key knowledge, concepts, and skills areas)
-7. Teaching and learning activities (learningActivities \u2014 2 to 4 concise learner-centred bullet strings)
+6. Content (content \u2014 concise key knowledge/concepts)
+7. Teaching and learning activities (learningActivities \u2014 2 to 3 concise learner-centred bullet strings)
 8. Teaching and learning materials (tlMaterials)
 9. Assessment methods (assessmentMethods)
 10. References (references \u2014 include CDC syllabus code/reference + realistic Zambian textbook/module)
@@ -5023,9 +6704,10 @@ School: ${profile.schoolName}, Province: ${profile.province}, District: ${profil
 Subject: ${subject}, Grade: ${grade}, Curriculum: ${framework}, Term: ${activeTerm}, Academic Year: ${profile.academicYear}.
 Teaching Schedule: ${weeksCount} teaching weeks, ${lessonsPerWeek} lessons per week, ${availablePeriods} available teaching periods total.
 Assessment Schedule: ${assessmentSchedule}.
-Scope: ${isFullTerm ? `Distribute ALL provided official topics logically across the ${weeksCount} weeks with NO unnecessary repetition.` : `Cover selected topic(s): ${topic}${subTopic ? ` (${subTopic})` : ""} logically across the term without unnecessary repetition.`}
-For milestone weeks (such as Mid-Term Test if scheduled, Revision weeks, End-of-Term Exams), set isMilestoneRow: true, milestoneLabel: "REVISION" or "END OF TERM TEST", topic to that label, and remarks to "".
-For teaching weeks, set isMilestoneRow: false, milestoneLabel: "", fill all pedagogical columns accurately from the Official Curriculum Context below (never inventing official syllabus codes), plus fill expectedStandard and tlMethods briefly for backwards compatibility.
+${weeklyPlanBlock}
+IMPORTANT: For any week marked [Leave BLANK / ""], set isMilestoneRow: false, milestoneLabel: "", topic: "", subTopic: "", specificOutcome: "", specificCompetences: "", content: "", learningActivities: [], tlMaterials: "", assessmentMethods: "", references: "", remarks: "" so the teacher chooses their own topic.
+For milestone weeks, set isMilestoneRow: true, milestoneLabel to the milestone label, topic to that label, and remarks to "".
+For assigned teaching weeks, set isMilestoneRow: false, milestoneLabel: "", fill the pedagogical columns concisely from the Official Curriculum Context below (never inventing official syllabus codes), plus fill expectedStandard and tlMethods briefly for backwards compatibility.
 ${officialContext}
 ${contextBlock} ${notesBlock}`;
   }
@@ -5038,29 +6720,33 @@ ${JSON.stringify(
 ` : "";
   if (type === "lesson_plan") {
     const totalPupils = profile.defaultBoys + profile.defaultGirls;
-    const outcomeFocus = specificOutcome ? `Primary Learning Outcome / Competency to master: ${specificOutcome}.` : "";
-    return `Generate a comprehensive daily Zambian LESSON PLAN in JSON.
+    const outcomeFocus = specificOutcome ? `Main Learning Outcome: ${specificOutcome}.` : "";
+    return `Generate a SIMPLE, STRAIGHTFORWARD, ready-to-teach daily Zambian LESSON PLAN in JSON.
+Keep every sentence short, clear, and direct so a teacher can scan and teach straight from the page. Avoid long academic paragraphs or jargon.
 School: ${profile.schoolName}, Teacher: ${profile.teacherName}, Date: ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}, Time: "08:00 hrs".
 Grade: ${grade}, Subject: ${subject}, Framework: ${framework}, Duration: ${durationMinutes} Minutes, No. of Pupils: "${totalPupils} (${profile.defaultBoys} Boys, ${profile.defaultGirls} Girls)".
 Topic: ${topic}. Sub-Topic: ${subTopic || topic}.
 ${outcomeFocus}
-Required fields:
-- learningOutcomes (aligned directly to the official outcomes/competencies below)
-- learningObjective (measurable SMART objective aligned with the official competency/outcome)
-- lessonGoal ("By the end of this lesson, learners will...")
-- rationale (why this lesson matters and pedagogical approach with Zambian classroom examples)
-- prerequisiteKnowledge (previous knowledge learners bring)
-- references & textbookReferences (official syllabus reference + realistic Zambian Pupil's Book / Teacher's Guide)
-- teachingAids (comma-separated locally available Zambian aids)
-- steps: 5 or 6 stages covering Introduction, Lesson Development (Teacher & Learner Activities), Practice/Application, and Conclusion whose durationMinutes sum EXACTLY to ${durationMinutes} minutes. Use pipe-separated values in method (e.g., "Explanation|Demonstration|Question & Answer").
-- assessment (concrete formative / competency-based assessment check during the lesson)
-- conclusion (how the teacher consolidates key points and links to the next lesson)
-- reflection (leave blank "" or a short post-lesson reflection prompt for teacher completion)
-- inclusiveStrategies (2-3 practical strategies supporting learners with diverse needs / large classes)
-- differentiatedActivities (2-3 tiered tasks for foundational, core, and fast learners)
-- remedialSuggestions (2 concrete follow-up support ideas)
-- enrichmentActivities (2 extension tasks linking to real Zambian life)
-- homeworkQuestions (3 concise questions), homeworkInstructions, homeworkDue ("Next lesson").
+Required fields (keep concise and practical):
+- learningOutcomes: 1 to 2 short bullet items aligned to the syllabus
+- learningObjective: 1 clear sentence starting with "By the end of the lesson, learners will be able to..."
+- lessonGoal: keep concise (1 short sentence matching the objective)
+- rationale: 1 short sentence on why the topic matters in everyday life
+- prerequisiteKnowledge: 1 short sentence on what learners already know
+- references: short official syllabus reference
+- textbookReferences: short Pupil's Book / Teacher's Guide line
+- teachingAids: short comma-separated list of simple classroom aids
+- steps: EXACTLY 4 clear stages \u2014 "Introduction", "Lesson Development", "Class Activity / Practice", and "Conclusion" \u2014 whose durationMinutes sum EXACTLY to ${durationMinutes} minutes. Use 1 to 2 short plain action sentences each for teacherActivity and learnersActivity, and a brief method label (e.g., "Discussion", "Demonstration", "Group Work", "Q & A").
+- assessment: 1 short sentence describing how you check understanding in class
+- conclusion: 1 short sentence summarizing the main takeaway
+- reflection: leave as empty string "" for the teacher to fill in after the lesson
+- inclusiveStrategies: [] (leave empty unless essential; keep simple \u2014 max 1 brief line)
+- differentiatedActivities: [] (keep empty for simplicity)
+- remedialSuggestions: [] (keep empty for simplicity)
+- enrichmentActivities: [] (keep empty for simplicity)
+- homeworkQuestions: 2 short, clear practice questions
+- homeworkInstructions: 1 short sentence (e.g., "Answer in your exercise book.")
+- homeworkDue: "Next lesson"
 ${sourceDocBlock}${officialContext}
 ${contextBlock} ${notesBlock}`;
   }
@@ -5200,23 +6886,23 @@ function handleGeminiError(res, err) {
   res.status(500).json({ error: raw, code: "AI_ERROR" });
 }
 function readCachedCdcCatalog() {
-  const liveCachedPath = path5.join(CDC_CACHE_DIR, "catalog.json");
-  if (fs4.existsSync(liveCachedPath)) {
-    return JSON.parse(fs4.readFileSync(liveCachedPath, "utf-8"));
+  const liveCachedPath = path6.join(CDC_CACHE_DIR, "catalog.json");
+  if (fs5.existsSync(liveCachedPath)) {
+    return JSON.parse(fs5.readFileSync(liveCachedPath, "utf-8"));
   }
-  if (fs4.existsSync(STATIC_CATALOG_PATH)) {
-    return JSON.parse(fs4.readFileSync(STATIC_CATALOG_PATH, "utf-8"));
+  if (fs5.existsSync(STATIC_CATALOG_PATH)) {
+    return JSON.parse(fs5.readFileSync(STATIC_CATALOG_PATH, "utf-8"));
   }
   return [];
 }
 async function fetchCdcPdfBuffer(id, resourceKind) {
-  fs4.mkdirSync(CDC_CACHE_DIR, { recursive: true });
-  const cacheFile = path5.join(CDC_CACHE_DIR, `${resourceKind}-${id}.bin`);
-  const metaFile = path5.join(CDC_CACHE_DIR, `${resourceKind}-${id}.meta.json`);
-  if (fs4.existsSync(cacheFile) && fs4.existsSync(metaFile)) {
-    const meta = JSON.parse(fs4.readFileSync(metaFile, "utf-8"));
+  fs5.mkdirSync(CDC_CACHE_DIR, { recursive: true });
+  const cacheFile = path6.join(CDC_CACHE_DIR, `${resourceKind}-${id}.bin`);
+  const metaFile = path6.join(CDC_CACHE_DIR, `${resourceKind}-${id}.meta.json`);
+  if (fs5.existsSync(cacheFile) && fs5.existsSync(metaFile)) {
+    const meta = JSON.parse(fs5.readFileSync(metaFile, "utf-8"));
     return {
-      buffer: fs4.readFileSync(cacheFile),
+      buffer: fs5.readFileSync(cacheFile),
       filename: meta.filename,
       contentType: meta.contentType
     };
@@ -5235,12 +6921,12 @@ async function fetchCdcPdfBuffer(id, resourceKind) {
   if (buffer.length < 100) {
     throw new Error("CDC Digital Library returned an empty file.");
   }
-  fs4.writeFileSync(cacheFile, buffer);
-  fs4.writeFileSync(metaFile, JSON.stringify({ filename, contentType }));
+  fs5.writeFileSync(cacheFile, buffer);
+  fs5.writeFileSync(metaFile, JSON.stringify({ filename, contentType }));
   return { buffer, filename, contentType };
 }
 async function requireAuth(req, res, next) {
-  const caller = await verifyFirebaseBearer(req.headers.authorization);
+  const caller = await verifyAppCaller(req);
   if (!caller) {
     const legacyAdmin = validateAdminToken(req.headers.authorization);
     if (legacyAdmin) {
@@ -5254,20 +6940,20 @@ async function requireAuth(req, res, next) {
       return;
     }
     res.status(401).json({
-      error: "Authentication required. Please sign in with your verified Google account."
+      error: "Authentication required. Please sign in to continue."
     });
     return;
   }
   req.caller = caller;
   next();
 }
-async function requireAdmin(req, res, next) {
+async function requireAdmin2(req, res, next) {
   const session = validateAdminToken(req.headers.authorization);
   if (session) {
     next();
     return;
   }
-  const caller = await verifyFirebaseBearer(req.headers.authorization);
+  const caller = await verifyAppCaller(req);
   if (caller?.isAdmin) {
     next();
     return;
@@ -5287,17 +6973,34 @@ async function startServer() {
       }
     })
   );
+  const resolveFrontendDir = () => {
+    const candidates = [
+      path6.resolve(__dirname, "web"),
+      path6.resolve(__dirname, "dist"),
+      path6.resolve(__dirname, "cpanel-deploy", "web"),
+      path6.resolve(__dirname, "cpanel-deploy", "dist")
+    ];
+    return candidates.find(
+      (candidate) => fs5.existsSync(path6.join(candidate, "index.html"))
+    );
+  };
   app.get("/api/health", (_req, res) => {
     const aiConfigured = Boolean(getAiClient());
-    const distFound = fs4.existsSync(path5.resolve(__dirname, "dist", "index.html")) || fs4.existsSync(path5.resolve(__dirname, "cpanel-deploy", "dist", "index.html"));
+    const distFound = Boolean(resolveFrontendDir());
+    const dbError = appDb.getInitError();
     res.json({
       ok: true,
       model: MODEL_NAME,
       aiConfigured,
       distFound,
+      dbMode: appDb.getMode(),
+      dbReady: appDb.isReady(),
+      ...dbError ? { dbNotice: "MySQL unavailable, using local JSON fallback." } : {},
       curriculumStats: curriculumDb.getStats()
     });
   });
+  await appDb.init();
+  registerAppRoutes(app);
   app.get("/api/curriculum/stats", (_req, res) => {
     res.json(curriculumDb.getStats());
   });
@@ -5382,7 +7085,7 @@ async function startServer() {
   app.get("/api/admin/auth/status", async (req, res) => {
     const status = getAdminAuthStatus();
     const session = validateAdminToken(req.headers.authorization);
-    const caller = await verifyFirebaseBearer(req.headers.authorization);
+    const caller = await verifyAppCaller(req);
     res.json({
       ...status,
       authenticated: Boolean(session || caller?.isAdmin),
@@ -5413,13 +7116,13 @@ async function startServer() {
     revokeAdminToken(req.headers.authorization);
     res.json({ ok: true });
   });
-  app.get("/api/admin/curriculum/documents", requireAdmin, (_req, res) => {
+  app.get("/api/admin/curriculum/documents", requireAdmin2, (_req, res) => {
     res.json({
       documents: curriculumDb.listDocuments(),
       stats: curriculumDb.getStats()
     });
   });
-  app.get("/api/admin/curriculum/records", requireAdmin, (req, res) => {
+  app.get("/api/admin/curriculum/records", requireAdmin2, (req, res) => {
     const statusParam = clampStr(req.query.status, 20, "all");
     const fwParam = clampStr(req.query.framework, 10, "");
     const framework = ALLOWED_FRAMEWORKS.includes(fwParam) ? fwParam : void 0;
@@ -5440,7 +7143,7 @@ async function startServer() {
   });
   app.post(
     "/api/admin/curriculum/upload",
-    requireAdmin,
+    requireAdmin2,
     (req, res, next) => {
       upload.single("file")(req, res, (err) => {
         if (err) {
@@ -5458,26 +7161,26 @@ async function startServer() {
         res.status(400).json({ error: "Please select a PDF, DOCX, or XLSX file to upload." });
         return;
       }
-      const ext = path5.extname(file.originalname || "").toLowerCase();
+      const ext = path6.extname(file.originalname || "").toLowerCase();
       if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
         res.status(400).json({ error: "Unsupported file extension." });
         return;
       }
-      const safeOriginal = path5.basename(file.originalname).replace(/[^a-zA-Z0-9._ -]/g, "_").slice(0, 140);
-      const storedFilename = `${crypto4.randomUUID()}${ext}`;
-      const resolvedTarget = path5.resolve(UPLOAD_DIR, storedFilename);
-      const resolvedBase = path5.resolve(UPLOAD_DIR) + path5.sep;
+      const safeOriginal = path6.basename(file.originalname).replace(/[^a-zA-Z0-9._ -]/g, "_").slice(0, 140);
+      const storedFilename = `${crypto6.randomUUID()}${ext}`;
+      const resolvedTarget = path6.resolve(UPLOAD_DIR, storedFilename);
+      const resolvedBase = path6.resolve(UPLOAD_DIR) + path6.sep;
       if (!resolvedTarget.startsWith(resolvedBase)) {
         res.status(400).json({ error: "Invalid upload destination path." });
         return;
       }
-      fs4.mkdirSync(UPLOAD_DIR, { recursive: true });
-      fs4.writeFileSync(resolvedTarget, file.buffer);
+      fs5.mkdirSync(UPLOAD_DIR, { recursive: true });
+      fs5.writeFileSync(resolvedTarget, file.buffer);
       const fwRaw = clampStr(req.body?.frameworkHint, 10, "");
       const frameworkHint = ALLOWED_FRAMEWORKS.includes(fwRaw) ? fwRaw : void 0;
       const gradeHint = clampStr(req.body?.gradeHint, 80, "") || void 0;
       const subjectHint = clampStr(req.body?.subjectHint, 100, "") || void 0;
-      const docId = `doc-${crypto4.randomBytes(6).toString("hex")}`;
+      const docId = `doc-${crypto6.randomBytes(6).toString("hex")}`;
       const ai = getAiClient();
       const extraction = await extractCurriculumFromUpload({
         buffer: file.buffer,
@@ -5518,7 +7221,7 @@ async function startServer() {
       });
     }
   );
-  app.post("/api/admin/curriculum/records", requireAdmin, (req, res) => {
+  app.post("/api/admin/curriculum/records", requireAdmin2, (req, res) => {
     const body = req.body;
     const fw = body.framework && ALLOWED_FRAMEWORKS.includes(body.framework) ? body.framework : "CBC";
     const grade = clampStr(body.grade, 80, "");
@@ -5574,7 +7277,7 @@ async function startServer() {
       stats: curriculumDb.getStats()
     });
   });
-  app.patch("/api/admin/curriculum/records/:id", requireAdmin, (req, res) => {
+  app.patch("/api/admin/curriculum/records/:id", requireAdmin2, (req, res) => {
     const id = clampStr(req.params.id, 100, "");
     const body = req.body;
     const updated = curriculumDb.updateRecord(id, {
@@ -5595,7 +7298,7 @@ async function startServer() {
     }
     res.json({ record: updated, stats: curriculumDb.getStats() });
   });
-  app.post("/api/admin/curriculum/records/:id/approve", requireAdmin, (req, res) => {
+  app.post("/api/admin/curriculum/records/:id/approve", requireAdmin2, (req, res) => {
     const id = clampStr(req.params.id, 100, "");
     const approved = curriculumDb.approveRecord(id);
     if (!approved) {
@@ -5604,13 +7307,13 @@ async function startServer() {
     }
     res.json({ record: approved, stats: curriculumDb.getStats() });
   });
-  app.post("/api/admin/curriculum/documents/:id/publish", requireAdmin, (req, res) => {
+  app.post("/api/admin/curriculum/documents/:id/publish", requireAdmin2, (req, res) => {
     const id = clampStr(req.params.id, 100, "");
     const includeDuplicates = Boolean(req.body?.includeDuplicates);
     const result = curriculumDb.bulkPublishDocument(id, includeDuplicates);
     res.json({ ...result, stats: curriculumDb.getStats() });
   });
-  app.delete("/api/admin/curriculum/records/:id", requireAdmin, (req, res) => {
+  app.delete("/api/admin/curriculum/records/:id", requireAdmin2, (req, res) => {
     const id = clampStr(req.params.id, 100, "");
     const removed = curriculumDb.deleteRecord(id);
     if (!removed) {
@@ -5619,7 +7322,7 @@ async function startServer() {
     }
     res.json({ ok: true, stats: curriculumDb.getStats() });
   });
-  app.post("/api/admin/curriculum/records/:id/toggle-active", requireAdmin, (req, res) => {
+  app.post("/api/admin/curriculum/records/:id/toggle-active", requireAdmin2, (req, res) => {
     const id = clampStr(req.params.id, 100, "");
     const isActive = Boolean(req.body?.isActive);
     const updated = curriculumDb.toggleRecordActive(id, isActive);
@@ -5629,7 +7332,7 @@ async function startServer() {
     }
     res.json({ record: updated, stats: curriculumDb.getStats() });
   });
-  app.post("/api/admin/curriculum/records/:id/subtopics", requireAdmin, (req, res) => {
+  app.post("/api/admin/curriculum/records/:id/subtopics", requireAdmin2, (req, res) => {
     const id = clampStr(req.params.id, 100, "");
     const title = clampStr(req.body?.title, 220, "");
     if (!title) {
@@ -5651,17 +7354,17 @@ async function startServer() {
     }
     res.status(201).json({ record: updated, stats: curriculumDb.getStats() });
   });
-  app.get("/api/admin/curriculum/history", requireAdmin, (req, res) => {
+  app.get("/api/admin/curriculum/history", requireAdmin2, (req, res) => {
     const limit = clampInt(req.query.limit, 10, 300, 100);
     res.json({ items: curriculumDb.getHistory(limit) });
   });
-  app.get("/api/admin/curriculum/completeness", requireAdmin, (_req, res) => {
+  app.get("/api/admin/curriculum/completeness", requireAdmin2, (_req, res) => {
     res.json({ items: curriculumDb.getCompletenessReport() });
   });
-  app.get("/api/admin/curriculum/versions", requireAdmin, (_req, res) => {
+  app.get("/api/admin/curriculum/versions", requireAdmin2, (_req, res) => {
     res.json(curriculumDb.getVersionSummary());
   });
-  app.use("/api/planning", requireAdmin);
+  app.use("/api/planning", requireAdmin2);
   app.get("/api/planning/profile", (_req, res) => {
     res.json({ profile: planningDb.getProfile() });
   });
@@ -5961,12 +7664,12 @@ async function startServer() {
     const targetGrade = clampStr(body.grade, 60, "");
     const targetSubject = clampStr(body.subject, 80, "");
     const docTitle = clampStr(body.title, 180, `CDC Document #${id}`);
-    fs4.mkdirSync(CDC_CACHE_DIR, { recursive: true });
+    fs5.mkdirSync(CDC_CACHE_DIR, { recursive: true });
     const cacheKey = `${resourceKind}-${id}-${targetGrade.replace(/[^a-zA-Z0-9]/g, "_").toLowerCase() || "all"}`;
-    const extractedCachePath = path5.join(CDC_CACHE_DIR, `extracted-${cacheKey}.json`);
-    if (fs4.existsSync(extractedCachePath)) {
+    const extractedCachePath = path6.join(CDC_CACHE_DIR, `extracted-${cacheKey}.json`);
+    if (fs5.existsSync(extractedCachePath)) {
       const cachedTopics = JSON.parse(
-        fs4.readFileSync(extractedCachePath, "utf-8")
+        fs5.readFileSync(extractedCachePath, "utf-8")
       );
       res.json({ topics: cachedTopics, sourceTitle: docTitle, cached: true });
       return;
@@ -6042,7 +7745,7 @@ async function startServer() {
       const rawText = (interaction.output_text ?? "").trim();
       const parsed = JSON.parse(rawText);
       const topics = Array.isArray(parsed.topics) ? parsed.topics : [];
-      fs4.writeFileSync(extractedCachePath, JSON.stringify(topics, null, 2));
+      fs5.writeFileSync(extractedCachePath, JSON.stringify(topics, null, 2));
       res.json({ topics, sourceTitle: docTitle, cached: false });
     } catch (err) {
       handleGeminiError(res, err);
@@ -6170,6 +7873,15 @@ async function startServer() {
       lessonsPerWeek,
       availablePeriods,
       termStartDate: clampStr(body.termStartDate, 20, ""),
+      weeklyTopicPlan: Array.isArray(body.weeklyTopicPlan) ? body.weeklyTopicPlan.slice(0, 14).map((item) => {
+        const raw = item;
+        return {
+          week: clampInt(raw?.week, 1, 14, 1),
+          topicId: typeof raw?.topicId === "string" ? clampStr(raw.topicId, 120) : void 0,
+          topic: clampStr(raw?.topic, 240, ""),
+          isMilestone: Boolean(raw?.isMilestone)
+        };
+      }).filter((item) => item.topic.length > 0) : void 0,
       weekNumber,
       dayOfWeek,
       durationMinutes: clampInt(body.durationMinutes, 30, 120, 40),
@@ -6367,10 +8079,10 @@ ${JSON.stringify(docForPrompt)}`,
     });
     res.json(result);
   });
-  app.get("/api/admin/billing/summary", requireAdmin, (_req, res) => {
+  app.get("/api/admin/billing/summary", requireAdmin2, (_req, res) => {
     res.json(getBillingGateSummary());
   });
-  app.post("/api/admin/billing/config", requireAdmin, (req, res) => {
+  app.post("/api/admin/billing/config", requireAdmin2, (req, res) => {
     const body = req.body;
     if (typeof body.requirePaidAccess !== "boolean") {
       res.status(400).json({ error: "requirePaidAccess must be a boolean." });
@@ -6379,7 +8091,7 @@ ${JSON.stringify(docForPrompt)}`,
     const enabled = setRequirePaidAccess(body.requirePaidAccess);
     res.json({ ok: true, requirePaidAccess: enabled });
   });
-  app.post("/api/admin/billing/sync-subscription", requireAdmin, (req, res) => {
+  app.post("/api/admin/billing/sync-subscription", requireAdmin2, (req, res) => {
     const body = req.body;
     if (!body.uid || typeof body.uid !== "string" || !body.packageId || typeof body.packageId !== "string" || !body.packageName || !body.status || !body.expiresAt) {
       res.status(400).json({ error: "Invalid subscription snapshot payload." });
@@ -6407,7 +8119,7 @@ ${JSON.stringify(docForPrompt)}`,
     });
     res.json({ ok: true });
   });
-  app.delete("/api/admin/billing/subscriptions/:uid", requireAdmin, (req, res) => {
+  app.delete("/api/admin/billing/subscriptions/:uid", requireAdmin2, (req, res) => {
     const uid = clampStr(req.params.uid, 128);
     if (!uid) {
       res.status(400).json({ error: "Valid subscriber uid is required." });
@@ -6442,7 +8154,7 @@ ${JSON.stringify(docForPrompt)}`,
     });
     res.json({ ok: true, received: true });
   });
-  const isCompiledServer = path5.extname(__filename) === ".js" || path5.extname(__filename) === ".mjs";
+  const isCompiledServer = path6.extname(__filename) === ".js" || path6.extname(__filename) === ".mjs";
   const serveStaticProd = process.env.NODE_ENV === "production" || isCompiledServer && process.env.NODE_ENV !== "development";
   if (!serveStaticProd) {
     const { createServer: createViteServer } = await import("vite");
@@ -6452,13 +8164,7 @@ ${JSON.stringify(docForPrompt)}`,
     });
     app.use(vite.middlewares);
   } else {
-    const candidateDistPaths = [
-      path5.resolve(__dirname, "dist"),
-      path5.resolve(__dirname, "cpanel-deploy", "dist")
-    ];
-    const distPath = candidateDistPaths.find(
-      (candidate) => fs4.existsSync(path5.join(candidate, "index.html"))
-    );
+    const distPath = resolveFrontendDir();
     if (distPath) {
       app.use(
         express.static(distPath, {
@@ -6466,7 +8172,7 @@ ${JSON.stringify(docForPrompt)}`,
           setHeaders: (res, filePath) => {
             if (filePath.endsWith(".html")) {
               res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-            } else if (filePath.includes(`${path5.sep}assets${path5.sep}`)) {
+            } else if (filePath.includes(`${path6.sep}assets${path6.sep}`)) {
               res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
             }
           }
@@ -6482,17 +8188,17 @@ ${JSON.stringify(docForPrompt)}`,
           return;
         }
         res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-        res.sendFile(path5.join(distPath, "index.html"));
+        res.sendFile(path6.join(distPath, "index.html"));
       });
     } else {
-      console.error("Production build not found in:", candidateDistPaths);
+      console.error("Production frontend build (web/ or dist/) not found next to server.js.");
       app.get("*", (req, res) => {
         if (req.path.startsWith("/api/")) {
           res.status(404).json({ error: "API endpoint not found." });
           return;
         }
         res.status(503).type("html").send(
-          '<!doctype html><html><body style="font-family:sans-serif;background:#0B1730;color:#E8EEF8;padding:40px"><h2>rYN Plan build folder is missing</h2><p>The server started, but the compiled frontend (<code>dist/index.html</code>) was not found.</p><p>Deploy the contents of <code>cpanel-deploy/</code> (or upload <code>rynplan-cpanel.zip</code>) so <code>dist/</code> sits next to <code>server.js</code>.</p></body></html>'
+          '<!doctype html><html><body style="font-family:sans-serif;background:#0B1730;color:#E8EEF8;padding:40px"><h2>rYN Plan frontend folder is missing</h2><p>The server started, but neither <code>web/index.html</code> nor <code>dist/index.html</code> was found next to <code>server.js</code>.</p><p>Upload the full contents of <code>cpanel-deploy/</code> (or extract <code>rynplan-cpanel.zip</code>) so <code>web/</code> sits next to <code>server.js</code>.</p></body></html>'
         );
       });
     }

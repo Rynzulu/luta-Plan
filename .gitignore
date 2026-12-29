@@ -8,6 +8,7 @@ uploads/curriculum/*
 !uploads/curriculum/.gitkeep
 .cdc-cache/*
 !.cdc-cache/.gitkeep
+data/app-store.json
 data/planning-db.json
 data/billing-gate.json
 data/admin-auth.json
